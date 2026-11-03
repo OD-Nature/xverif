@@ -408,6 +408,11 @@ backend/action 合同不接受 `-1` score/count sentinel；不适用值必须是
 保留已生成的 URG 原文及未完成产物，原成功路径不会发布；应先检查原文再清理该目录。
 失败诊断不能当作完整 bundle，摘要查询成功也不代表明细导出成功。
 
+功能覆盖报告的展开缺口表之后，可能紧接 Variable 的 `User Defined Bins`，或 Cross 的
+`User Defined Cross Bins` / `Automatically Generated Cross Bins` 附表。附表中的
+`Excluded/Illegal` 项不计入 gap；解析器按当前对象类型和名称识别边界，并在报告提供
+数值摘要时逐对象核对未覆盖数量。未知标题、缺失明细、数量不符或未展开的缺口仍明确报错。
+
 `export.code_coverage` 不输出 Markdown。它要求 `scopes` 指定一个或多个具体 elaborated
 instance，在 `output.path` 下建立秒级时间戳目录，并为每个 instance、每个请求 metric
 分别输出 JSON 和 XOUT；`xcov_code_coverage_bundle.v2` 只在根目录保存一份

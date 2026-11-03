@@ -172,6 +172,13 @@ def _parse_functional_gaps(text: str) -> List[Json]:
             expanded = "NUMBER" not in lines[table_header]
             numeric_columns = 2 if expanded else 3
             object_name = summary.group(2)
+            if summary.group(1) == "Cross":
+                bin_table_headers = (
+                    f"User Defined Cross Bins for {object_name}",
+                    f"Automatically Generated Cross Bins for {object_name}",
+                )
+            else:
+                bin_table_headers = (f"User Defined Bins for {object_name}",)
             object_rows = 0
             for line in lines[table_header + 1:]:
                 stripped = line.strip()
@@ -179,12 +186,11 @@ def _parse_functional_gaps(text: str) -> List[Json]:
                     continue
                 if set(stripped) <= {"-", " "}:
                     break
-                if (summary.group(1) == "Cross"
-                        and stripped == f"User Defined Cross Bins for {object_name}"):
-                    # URG appends a separate user-bin table here, including
-                    # Excluded/Illegal bins that are not coverage gaps. The
-                    # summary total below still rejects any missing gap rows,
-                    # including uncovered user bins not present in this table.
+                if stripped in bin_table_headers:
+                    # URG appends separate bin tables after the uncovered
+                    # rows, including compressed Excluded/Illegal entries.
+                    # Match the current object and kind exactly; the summary
+                    # total below still rejects any missing uncovered bins.
                     break
                 fields = stripped.split()
                 bin_parts = fields[:-numeric_columns]
