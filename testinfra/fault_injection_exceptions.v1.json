@@ -7,6 +7,8 @@
     "xverif_mcp/tests/test_xdebug_session_action_guard.py": "非法 session/action 组合的拒绝路径故障注入"
   },
   "test_exceptions": {
+    "xcov/tests/test_cache_capacity_error.py::test_full_cache_preserves_error_and_details": "注入缓存容量检查，验证 session.open 完整保留实际缓存计数与上限",
+    "xcov/tests/test_empty_functional_export.py::test_brief_report_omission_requires_verified_current_evidence": "模拟 URG 缺失明细和缓存污染，验证无证据时拒绝发布",
     "xcov/tests/test_npi_worker.py::test_unconfirmed_snapshot_writer_stays_owned_until_cleanup": "模拟 EL 快照进程退出未确认，验证清理责任保留且阻止第二次启动",
     "xcov/tests/test_urg_boundaries.py::test_code_only_cache_tracks_exact_artifacts_and_rebuilds_tampering": "缓存构建与篡改故障注入，验证合法可选报告与强制完整性检查",
     "xcov/tests/test_urg_boundaries.py::test_version_probe_uses_full64_and_caches_success": "替换版本进程以验证 full64 参数与成功结果缓存，不启动厂商程序",

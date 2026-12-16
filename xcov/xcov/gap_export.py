@@ -12,6 +12,46 @@ from .errors import XcovError
 Json = Dict[str, Any]
 
 
+def prove_empty_functional_gaps(rows: Iterable[Json], scope: str | None = None) -> List[Json]:
+    """Require complete integer counts, including each covered TYPE's instances."""
+    items = list(rows)
+    if scope:
+        # A class group can have a lexical TYPE and a separate instance path.
+        # Check the entire variant if either is in the selected hierarchy.
+        selected = set()
+        for row in items:
+            for path in (row.get("variant"), row.get("instance")):
+                if not path:
+                    continue
+                owner = path.replace("::", ".").rpartition(".")[0]
+                if owner == scope or owner.startswith(scope + "."):
+                    selected.add(row["variant"])
+        items = [row for row in items if row.get("variant") in selected]
+
+    leaves = []
+    groups = set()
+    proved = set()
+    error = XcovError("URG_ARTIFACT_MISSING",
+                      "missing grpinfo.txt is not justified by complete functional bin counts")
+    for row in items:
+        counts = (row.get("covered"), row.get("coverable"), row.get("missing"))
+        if row.get("analysis_complete") is not True or any(type(n) is not int for n in counts):
+            raise error
+        covered, coverable, missing = counts
+        if coverable < 0 or covered != coverable or missing != 0:
+            raise error
+        identity = (row.get("variant"), row.get("instance"))
+        if row.get("node_kind") in {"Coverage Point", "Cross Coverage"}:
+            leaves.append(row)
+            if coverable:
+                proved.add(identity)
+        else:
+            groups.add(identity)
+    if not proved or not groups.issubset(proved):
+        raise error
+    return leaves
+
+
 def build_gap_payload(metric: str, vdb: str, rows: Iterable[Json]) -> Json:
     prefix = "A" if metric == "assert" else "FC"
     leaf_type = "npiCovCoverBin" if metric == "functional" else None

@@ -519,7 +519,8 @@ def test_urg_runner_direct_timeout_reclaims_whole_group(tmp_path):
         try:
             with open(f"/proc/{grandchild_pid}/stat", "r", encoding="utf-8") as handle:
                 state = handle.read().rsplit(") ", 1)[-1].split(" ", 1)[0]
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # The task can be reaped between opening /proc/<pid>/stat and reading it.
             state = None
         if state in (None, "Z"):
             break

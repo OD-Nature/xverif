@@ -67,6 +67,7 @@ fixtures:
     outputs:
       - {name: full_case1, path: full_case1.vdb, kind: dir}
       - {name: full_case2, path: full_case2.vdb, kind: dir}
+      - {name: full_covered, path: full_covered.vdb, kind: dir}
       - {name: full_case1_repeat, path: full_case1_repeat.vdb, kind: dir}
       - {name: full_combined, path: full_combined.vdb, kind: dir}
       - {name: full_merged, path: full_merged.vdb, kind: dir}

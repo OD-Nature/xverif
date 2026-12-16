@@ -137,8 +137,11 @@ VDB/selection/EL 时生成并缓存固定 URG summary）：
 {"api_version":"xcov.v1","request_id":"req-6","action":"export.exclude","target":{"session_id":"cov0"},"args":{"output":{"path":"coverage_exclusions/merged.el"}}}
 ```
 
-functional coverage export（输出目录内保留 `grpinfo.txt`，并生成 `functional.json`、
-`functional.xout`；gap ID 为 `FC0001` 起）。一次 URG 调用完整展开交叉 bin 和自动 bin，
+显式 URG 后端的功能覆盖导出生成 `functional.json` 和 `functional.xout`，
+gap ID 从 `FC0001` 开始。通常保留 `grpinfo.txt`。若 URG 省略此文件，核对
+`functional_empty_proof.json` 和 `functional_summary.xml`。只有所选 TYPE 和实例的
+点及 cross 完整计数均证实无缺口时才接受空结果，不能根据四舍五入后的 100% 判断。
+一次 URG 调用完整展开交叉 bin 和自动 bin，
 并核对报告总数。NPI 有时只能排除合并后的自动 bin 范围；此时必须同时选择整个原生
 范围内的 gap，并使用相同 reason。只选择其中一部分会明确失败，不会排除相邻 bin；
 成功后 CSV 保存 NPI 原生范围身份。读取导出不会启动 NPI。URG 类型视图和实例
@@ -205,6 +208,9 @@ assert export（输出目录内保留 `asserts.txt`，并生成 `assert.json`、
   decision 在这条路径中未求值。Decision kind 支持 `if/case/casez/casex/ternary`；
   多行三目的 `at` 指向 predicate 实际行；真值表中的 `0/1` 直接表示 predicate 的
   false/true 分支。
+- URG 模块归属按 `Module self-instances` 核对，忽略排除后缀 `(x)` 和 `(X)`。
+  `.svi` 是有效的接口源码。Branch 的 `ID/LINE` 要与实际条件一致。Toggle 的
+  `Other bits of` 只包含未列出的位，缺失边沿数与 gap 行数可能不同。
 - line 使用 `xcov.code_coverage.line.v2`：只输出有缺口的过程块，先读 context 表的
   kind/at/covered/coverable/missing/pct，再读紧邻 uncovered 表的 gap_id/at/statement。
 - condition 使用 `xcov.code_coverage.condition.v2`：condition 表给出位置与完整表达式，
@@ -268,6 +274,8 @@ assert export（输出目录内保留 `asserts.txt`，并生成 `assert.json`、
   bkill，失败不会 fallback 到 direct。
 - cache key 包含 VDB 内容、run manifest、URG provenance/固定参数、merged selection 和
   EL 内容；EL 变更会生成新 key。损坏 entry 会被隔离并重新生成，不会降级为 NPI 读取。
+- `XCOV_CACHE_CAPACITY_EXCEEDED` 时查看 `detail.entry_count`、`detail.max_entries`、
+  `detail.size_bytes` 和 `detail.max_bytes`，区分条目数和字节数限制。
 - 缓存默认 soft admission 阈值为 20 GiB/128 entries，可用
   `XVERIF_XCOV_CACHE_MAX_BYTES` 和 `XVERIF_XCOV_CACHE_MAX_ENTRIES` 调整。warm hit 是纯只读
   校验；cold miss 通过 per-key 原子 claim 保证同 key 只运行一次 URG。不同 key 并发 cold

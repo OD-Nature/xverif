@@ -246,6 +246,31 @@ def _read_valid_entry(
     return index
 
 
+def copy_verified_summary_xml(
+    cache_info: Json | None, vdb: str, el_path: str | None, destination: Path,
+) -> str:
+    """Bind the evidence to this session, including the current VDB and exclusion file."""
+    error = XcovError("URG_ARTIFACT_MISSING", "no valid URG summary for the current VDB and exclusions")
+    if not cache_info or not cache_info.get("entry") or not cache_info.get("key"):
+        raise error
+    entry = Path(cache_info["entry"])
+    manifest = _read_manifest(entry / "manifest.json")
+    if not manifest or not isinstance(manifest.get("identity"), dict):
+        raise error
+    try:
+        identity = _cache_identity(vdb, el_path, manifest["identity"].get("run_manifest_sha256"))
+        key = _identity_key(identity)
+        if key != cache_info["key"] or _read_valid_entry(entry, identity, key) is None:
+            raise error
+        digest = manifest["artifacts"]["session.xml"]["sha256"]
+        shutil.copyfile(entry / "report" / "session.xml", destination)
+        if _file_sha256(destination) != digest:
+            raise error
+        return digest
+    except (OSError, KeyError, TypeError) as exc:
+        raise error from exc
+
+
 def _fsync_file(path: Path) -> None:
     with path.open("rb") as handle:
         os.fsync(handle.fileno())

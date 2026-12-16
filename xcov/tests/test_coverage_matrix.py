@@ -34,6 +34,7 @@ ALL_VDBS = (
     "full_case1",
     "full_case2",
     "full_case1_repeat",
+    "full_covered",
     "full_combined",
     "full_merged",
     "full_merged_same",
@@ -352,3 +353,23 @@ def test_backends_agree_on_matrix(xverif_fixture, tmp_path, vdb_name):
     assert ucapi.code == urg.code
     assert ucapi.coverpoints == urg.coverpoints
     assert ucapi.crosses == urg.crosses
+
+
+@pytest.mark.parametrize("db, missing", [("full_merged", 4), ("full_covered", 0)])
+def test_urg_functional_export_keeps_the_evidence(xverif_fixture, tmp_path, db, missing):
+    resources = xverif_fixture("xcov.coverage_matrix")
+    output = tmp_path / db
+    with Loop("urg", _database(resources, db), tmp_path) as loop:
+        result = loop.call("export.functional_coverage", {
+            "output": {"path": str(output), "allow_absolute_path": True},
+        })
+    assert result["summary"]["analysis_complete"] is True
+    assert result["data"]["structured"]["gap_count"] == missing
+    assert len(json.loads((output / "functional.json").read_text())["gaps"]) == missing
+    if (output / "grpinfo.txt").is_file():
+        assert not (output / "functional_empty_proof.json").exists()
+    else:
+        assert missing == 0
+        proof = json.loads((output / "functional_empty_proof.json").read_text())
+        assert (output / proof["summary_file"]).is_file()
+        assert proof["items"] and all(row["missing"] == 0 for row in proof["items"])

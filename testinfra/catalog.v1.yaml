@@ -108,6 +108,11 @@ suites:
         - xcov/tests/test_urg_summary.py
         - xcov/tests/test_xcov.py
         - xcov/tests/test_branch_warning.py
+        - xcov/tests/test_branch_report.py
+        - xcov/tests/test_excluded_instance_report.py
+        - xcov/tests/test_toggle_report.py
+        - xcov/tests/test_cache_capacity_error.py
+        - xcov/tests/test_empty_functional_export.py
         - xcov/tests/test_urg_boundaries.py
         - xcov/tests/test_functional_scores.py
         - xcov/tests/test_functional_gaps.py

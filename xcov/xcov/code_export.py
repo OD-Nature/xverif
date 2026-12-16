@@ -1,11 +1,15 @@
 """Strict single-instance URG code-coverage artifact conversion."""
 from __future__ import annotations
 
+import itertools
 import json
+import math
 import os
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Tuple
+
+from .limits import MAX_GAP_ROWS, enforce_count
 
 
 Json = Dict[str, Any]
@@ -35,10 +39,10 @@ class CoverageExportParseError(RuntimeError):
 
 
 def _instance_has_no_self_metric(text: str, scope: str, metric: str) -> bool:
-    header = re.search(rf"^Module Instance : {re.escape(scope)}\s*$", text, re.MULTILINE)
+    header = re.search(rf"^Module Instance : {re.escape(scope)}(?:\([xX]\))?\s*$", text, re.MULTILINE)
     if not header:
         return False
-    following = re.search(r"^={8,}\nModule : \S+", text[header.end():], re.MULTILINE)
+    following = re.search(r"^Module(?: Instance)?[ \t]*:", text[header.end():], re.MULTILINE)
     block = text[header.end():header.end() + following.start() if following else len(text)]
     table = re.search(
         r"^Instance\s*:\s*\n\s*\n(?P<header>\s*[A-Z]+(?:\s+[A-Z]+)*\s*)\n"
@@ -61,19 +65,29 @@ def _module_has_only_target(text: str, module: str, scope: str) -> bool:
     header = re.search(rf"^Module : {re.escape(module)}\s*$", text, re.MULTILINE)
     if not header:
         return False
-    following = re.search(r"^={8,}\nModule : \S+", text[header.end():], re.MULTILINE)
+    following = re.search(r"^Module[ \t]*:", text[header.end():], re.MULTILINE)
     block = text[header.end():header.end() + following.start() if following else len(text)]
-    table = re.search(r"^Module self-instances\s*:\s*$", block, re.MULTILINE)
+    return _module_self_instances(block) == [scope]
+
+
+def _module_self_instances(block: str) -> List[str]:
+    # Parent and Subtrees tables repeat other modules' instance names.
+    table = re.search(r"^Module self-instances[ \t]*:[ \t]*\r?$", block, re.MULTILINE)
     if not table:
-        return False
-    end = re.search(r"^-{8,}\s*$", block[table.end():], re.MULTILINE)
-    rows = block[table.end():table.end() + end.start() if end else len(block)]
+        return []
+    rows = block[table.end():]
+    end = re.search(
+        r"^[ \t]*(?:-{8,}|={8,}|(?:Module(?: Instance)?|Parent|Subtrees)[ \t]*:)",
+        rows, re.MULTILINE,
+    )
+    if end:
+        rows = rows[:end.start()]
     instances = re.findall(
-        r"^\s*(?:(?:--|[\d.]+)\s+)+(\S+)\s*$",
+        r"^[ \t]*(?:(?:--|[\d.]+)[ \t]+)+(\S+)[ \t]*\r?$",
         rows,
         re.MULTILINE,
     )
-    return instances == [scope]
+    return [re.sub(r"\([xX]\)$", "", name) for name in instances]
 
 
 def _section(
@@ -86,7 +100,7 @@ def _section(
 ) -> str:
     heading = _HEADINGS[metric]
     pattern = re.compile(
-        rf"^{heading} Coverage for Instance : {re.escape(scope)}\s*$",
+        rf"^{heading} Coverage for Instance : {re.escape(scope)}(?:\([xX]\))?\s*$",
         re.MULTILINE,
     )
     match = pattern.search(text)
@@ -117,21 +131,20 @@ def _module_name(text: str, scope: str) -> str:
     for index, header in enumerate(headers):
         end = headers[index + 1].start() if index + 1 < len(headers) else len(text)
         block = text[header.end():end]
-        table = re.search(r"^Module self-instances\s*:\s*$", block, re.MULTILINE)
-        if table and re.search(rf"(?:^|\s){re.escape(scope)}(?:\s|$)", block[table.end():]):
+        if scope in _module_self_instances(block):
             return header.group(1)
     return "unknown"
 
 
 def _source_files(text: str, module: str) -> List[str]:
     if module == "unknown":
-        return sorted(set(re.findall(r"^(/\S+\.(?:sv|svh|v|vh))$", text, re.MULTILINE)))
+        return sorted(set(re.findall(r"^(/\S+\.(?:sv|svh|svi|v|vh))$", text, re.MULTILINE)))
     header = re.search(rf"^Module : {re.escape(module)}(?:\s|$)", text, re.MULTILINE)
     if not header:
         return []
     following = re.search(r"^Module(?: Instance)? :", text[header.end():], re.MULTILINE)
     block = text[header.end():header.end() + following.start() if following else len(text)]
-    return sorted(set(re.findall(r"^(/\S+\.(?:sv|svh|v|vh))$", block, re.MULTILINE)))
+    return sorted(set(re.findall(r"^(/\S+\.(?:sv|svh|svi|v|vh))$", block, re.MULTILINE)))
 
 
 def _source_context(files: List[str]) -> Tuple[str, List[str]]:
@@ -441,6 +454,38 @@ def _branch_warning_terms(
 def _branch_terms(block: str, source_files: List[str], absolute_sources: List[str]) -> List[Json]:
     terms: List[Json] = []
     warning_terms = _branch_warning_terms(block, source_files, absolute_sources)
+    # URG may use an explicit ID/LINE table instead of inline annotations.
+    # Use its source location and predicate, never infer an absent marker.
+    table = re.search(r"^[ \t]*ID[ \t]+LINE[ \t]*\r?$", block, re.MULTILINE)
+    if table:
+        numbered_sources = {
+            int(match.group(1)): match.group(2).strip()
+            for match in re.finditer(r"^\s*(\d+)[ \t]+(.+)$", block[:table.start()], re.MULTILINE)
+        }
+        for row in block[table.end():].splitlines():
+            if not row.strip():
+                continue
+            match = re.fullmatch(r"\s*-(\d+)-\s+(\d+)\s+(.+?)\s*", row)
+            if not match:
+                raise CoverageExportParseError("branch", "", "branch ID/LINE row is unsupported")
+            term_id, line_no = int(match.group(1)), int(match.group(2))
+            expression = match.group(3)
+            source = numbered_sources.get(line_no, "")
+            prefixes = [source[:q.start()] for q in re.finditer(r"\?", source)]
+            predicates = [_ternary_predicate(prefix) for prefix in prefixes]
+            # A leading nonblocking assignment and a comparison both use
+            # '<='. Keep the comparison intact unless URG names the RHS.
+            if prefixes and re.match(r"^[\w.$\[\]:]+\s*<=", prefixes[0]):
+                rhs = _assignment_rhs(prefixes[0])
+                if rhs:
+                    predicates.append(_ternary_predicate(rhs))
+            if expression not in predicates:
+                raise CoverageExportParseError("branch", "", "branch ID/LINE predicate does not match source")
+            terms.append({
+                "id": term_id, "marker": f"-{term_id}-", "kind": "ternary",
+                "at": _at(source_files, line_no), "expression": expression,
+                "source": _source_statement(absolute_sources[0] if len(absolute_sources) == 1 else None, line_no),
+            })
     source_lines = block.splitlines()
     prior_numbered: Tuple[int, str] | None = None
     for index, line in enumerate(source_lines):
@@ -522,9 +567,11 @@ def _branch_terms(block: str, source_files: List[str], absolute_sources: List[st
 def _branch_tables(section: str) -> List[Tuple[str, List[int], List[List[str]]]]:
     tables: List[Tuple[str, List[int], List[List[str]]]] = []
     cursor = 0
-    for label in re.finditer(r"^Branches:\s*$", section, re.MULTILINE):
+    labels = list(re.finditer(r"^Branches:[ \t]*\r?$", section, re.MULTILINE))
+    for index, label in enumerate(labels):
         source_block = section[cursor:label.start()]
-        suffix = section[label.end():]
+        end = labels[index + 1].start() if index + 1 < len(labels) else len(section)
+        suffix = section[label.end():end]
         header = re.search(r"^[ \t]*((?:-\d+-[ \t]+)+)Status[ \t]*\r?$", suffix, re.MULTILINE)
         if not header:
             raise CoverageExportParseError("branch", "", "branch status header is missing")
@@ -540,11 +587,13 @@ def _branch_tables(section: str) -> List[Tuple[str, List[int], List[List[str]]]]
                 if saw_status:
                     break
                 continue
-            status = re.match(r"^(.*?)\s+(Covered|Not Covered)\s*$", stripped)
+            status = re.match(r"^(.*?)\s+(Covered|Not Covered|Unreachable|Excluded|Illegal)\s*$", stripped)
             if not status:
-                if saw_status:
-                    break
-                continue
+                if not saw_status:
+                    continue
+                # The next source line can immediately follow a status row.
+                consumed = header.end() + row.start()
+                break
             saw_status = True
             value_text = status.group(1)
             values = [
@@ -553,7 +602,7 @@ def _branch_tables(section: str) -> List[Tuple[str, List[int], List[List[str]]]]
                 else value_text[start:].strip()
                 for value_index, start in enumerate(marker_starts)
             ]
-            if len(values) != len(ids):
+            if status.group(2) == "Not Covered" and not all(values):
                 raise CoverageExportParseError("branch", "", "branch vector width does not match markers")
             if status.group(2) == "Not Covered":
                 vectors.append(values)
@@ -640,7 +689,9 @@ def _line_groups(section: str, source_files: List[str]) -> List[Json]:
     contexts.sort(key=lambda item: item["line"])
     gaps = _line_gaps(section, source_files)
     for gap_index, gap in enumerate(gaps, 1):
-        line_no = int(str(gap["at"]).rsplit(":", 1)[1])
+        if gap["at"] is None:
+            raise CoverageExportParseError("line", "", "line gap source file is missing")
+        line_no = int(gap["at"].rsplit(":", 1)[1])
         owner = None
         for index, context in enumerate(contexts):
             next_line = next(
@@ -681,22 +732,69 @@ def _line_groups(section: str, source_files: List[str]) -> List[Json]:
     return groups
 
 
+def _toggle_shape(name: str) -> tuple[str, List[range]]:
+    """Parse URG's trailing integer dimensions without expanding wide signals."""
+    match = re.fullmatch(r"(.+?)((?:\[-?\d+(?::-?\d+)?\])+)", name)
+    if not match:
+        return name, []
+    dimensions = []
+    for left, right in re.findall(r"\[(-?\d+)(?::(-?\d+))?\]", match.group(2)):
+        low, high = sorted([int(left), int(right or left)])
+        dimensions.append(range(low, high + 1))
+    return match.group(1), dimensions
+
+
+def _toggle_width(name: str) -> int:
+    return math.prod(dim.stop - dim.start for dim in _toggle_shape(name)[1])
+
+
+def _toggle_bits(name: str) -> set[str]:
+    base, dimensions = _toggle_shape(name)
+    if _toggle_width(name) > 1_000_000:
+        raise CoverageExportParseError("toggle", "", "toggle range exceeds expansion limit")
+    return {base + "".join(f"[{i}]" for i in indices)
+            for indices in itertools.product(*dimensions)}
+
+
 def _toggle_gaps(section: str) -> List[Json]:
     gaps: List[Json] = []
     kind: str | None = None
+    # Keep single ranges compact. Only split signals need per-bit identities.
+    seen: Dict[str, str | set[str]] = {}
     for line in section.splitlines():
         stripped = line.strip()
         if stripped == "Port Details":
             kind = "port"
+            seen.clear()
             continue
         if stripped == "Signal Details":
             kind = "signal"
+            seen.clear()
             continue
         if kind is None or not stripped or stripped.startswith(("Toggle ", "Direction ")):
             continue
-        fields = stripped.split()
-        if len(fields) < 4 or fields[1] not in {"Yes", "No"}:
+        other = stripped.startswith("Other bits of ")
+        fields = stripped.removeprefix("Other bits of ").split()
+        if len(fields) < 4 or fields[1] not in {"Yes", "No", "Unreachable", "Excluded", "Illegal"}:
             continue
+        name = fields[0]
+        base, _ = _toggle_shape(name)
+        prior = seen.get(base)
+        if other and prior is None:
+            raise CoverageExportParseError("toggle", "", "other-bits range lacks explicit disjoint context")
+        if prior is None:
+            seen[base] = name
+        else:
+            known = _toggle_bits(prior) if isinstance(prior, str) else prior
+            bits = _toggle_bits(name)
+            if other:
+                remaining = bits - known
+                if not remaining or remaining == bits:
+                    raise CoverageExportParseError("toggle", "", "other-bits range lacks explicit disjoint context")
+            elif not known.isdisjoint(bits):
+                raise CoverageExportParseError("toggle", "", "explicit toggle ranges overlap")
+            known.update(bits)
+            seen[base] = known
         missing = []
         if fields[2] == "No":
             missing.append("1->0")
@@ -712,7 +810,13 @@ def _toggle_gaps(section: str) -> List[Json]:
         }
         if kind == "port" and len(fields) > 4:
             gap["direction"] = fields[4]
-        gaps.append(gap)
+        if other:
+            enforce_count("toggle_gap_rows", len(gaps) + len(remaining), MAX_GAP_ROWS)
+            for bit in sorted(remaining):
+                gaps.append(dict(gap, object=bit, raw_object="Other bits of " + name,
+                                 required="observe this bit completing the missing edges"))
+        else:
+            gaps.append(gap)
     return gaps
 
 
@@ -916,6 +1020,10 @@ def parse_metric_report(
             "non_actionable": _non_actionable(section),
         }
     gaps = parsers[metric]()
+    if metric == "toggle":
+        missing_edges = sum(_toggle_width(gap["object"]) * len(gap["missing_edges"]) for gap in gaps)
+        if missing_edges != coverage["missing"]:
+            raise CoverageExportParseError(metric, scope, "toggle edge count does not match coverage missing")
     if coverage["missing"] and not gaps:
         raise CoverageExportParseError(metric, scope, "uncovered objects could not be resolved")
     prefix = {"line": "L", "condition": "C", "branch": "B", "toggle": "T", "fsm": "F"}[metric]

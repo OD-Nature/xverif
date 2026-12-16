@@ -79,6 +79,7 @@ exclusion target 必要遍历和 EL load/set/save/unload。安装、LSF/Slurm、
    reason 排除、复查、先导出 CSV 再导出 EL、最后关闭 session”的流程；详见 xcov reference。
    显式使用 `urg` 时，`functional_coverage.summary` 返回 TYPE 分数，`scope.summary` 和
    `metrics.list` 的功能覆盖率按 XML Group 计数比计算，可能包含权重。代码覆盖摘要覆盖子树，代码明细只看所选实例自身。
+   URG 未生成 `grpinfo.txt` 时，先检查 `functional_empty_proof.json` 和配套 XML，不能仅凭文件缺失认定零缺口。
    明细解析失败时保留 `diagnostic_path` 指向的原始报告。多份 VDB 须先显式合并再查询。
 
 ## 禁止事项

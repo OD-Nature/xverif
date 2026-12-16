@@ -328,6 +328,30 @@ def _retain_failed_export(stage_dir: Path, exc: Exception) -> XcovError:
     return XcovError("INTERNAL_ERROR", str(exc), **detail)
 
 
+def _write_empty_functional_proof(sess, scope: str | None, stage_dir: Path) -> None:
+    from .gap_export import prove_empty_functional_gaps
+    from .urg_cache import copy_verified_summary_xml
+    from .urg_summary import functional_evidence_rows
+
+    # Materialize the normal merged summary if an EL change invalidated it.
+    # Read the checked copy, never combine stale rows with new evidence.
+    sess.backend.scope_functional_from_urg()
+    xml_path = stage_dir / "functional_summary.xml"
+    digest = copy_verified_summary_xml(sess.backend.cache_info, sess.vdb, sess.ensure_el_ready(), xml_path)
+    leaves = prove_empty_functional_gaps(functional_evidence_rows(xml_path), scope)
+    proof_path = stage_dir / "functional_empty_proof.json"
+    proof_path.write_text(json.dumps({
+        "vdb": str(Path(sess.vdb).resolve()),
+        "scope": scope,
+        "basis": "complete URG coverpoint/cross integer counts",
+        "missing_brief_artifact": "grpinfo.txt",
+        "summary_file": xml_path.name,
+        "summary_sha256": digest,
+        "items": leaves,
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _ensure_artifact_budget(proof_path, "functional_empty_proof")
+
+
 class Dispatcher:
     def __init__(self, sessions: SessionManager | None = None) -> None:
         self.sessions = sessions or SessionManager()
@@ -698,13 +722,16 @@ class Dispatcher:
                 structured_metric = "assert" if action == "export.assert" else "functional"
                 report_name = "asserts.txt" if structured_metric == "assert" else "grpinfo.txt"
                 report_path = stage_dir / report_name
-                if not report_path.is_file():
-                    raise XcovError(
-                        "URG_ARTIFACT_MISSING",
-                        f"URG did not produce {report_name}",
-                    )
-                _ensure_artifact_budget(report_path, f"urg_{structured_metric}_text")
-                rows = parse_urg_gap_report(structured_metric, report_path)
+                if structured_metric == "functional" and not os.path.lexists(report_path):
+                    _write_empty_functional_proof(sess, scope, stage_dir)
+                    rows = []
+                    note = "No grpinfo.txt. See functional_summary.xml and functional_empty_proof.json."
+                else:
+                    if report_path.is_symlink() or not report_path.is_file() or not report_path.stat().st_size:
+                        raise XcovError("URG_ARTIFACT_MISSING", f"URG did not produce a valid {report_name}")
+                    _ensure_artifact_budget(report_path, f"urg_{structured_metric}_text")
+                    rows = parse_urg_gap_report(structured_metric, report_path)
+                    note = f"URG text report written to {report_name} in output_dir."
                 if scope:
                     rows = [
                         row for row in rows
@@ -739,7 +766,7 @@ class Dispatcher:
             "scan_complete": True,
             "analysis_complete": True,
             "truncation_scopes": [],
-            "note": "URG text report written to output_dir. See modinfo.txt for details.",
+            "note": note,
         }
         return ok_response(req, summary, {"structured": structured} if structured else {})
 

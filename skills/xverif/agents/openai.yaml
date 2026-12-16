@@ -17,4 +17,5 @@ interface:
     URG 的 functional_coverage.summary 报 TYPE 分数，scope.summary 和 metrics.list 按 XML Group 计数比计算，可能包含权重。
     摘要覆盖子树，代码明细仅覆盖实例自身，解析失败时保留 diagnostic_path 指向的原文。
     xcov 先查询摘要，再导出 code/assert/functional gap。
+    URG 缺少 grpinfo.txt 时依据 functional_empty_proof.json 和配套 XML 核实零缺口。
     exclusion reason 必须先导出 CSV、再导出 EL，确认成功后才关闭 session。

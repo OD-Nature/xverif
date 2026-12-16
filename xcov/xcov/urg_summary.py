@@ -186,7 +186,7 @@ def _declared_test_count(lines: Iterable[str]) -> int:
     )
 
 
-def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
+def _read_xml_rows(xml_path: Path) -> Tuple[List[str], Dict[str, Json], List[Json], List[Json]]:
     metric_names: List[str] = []
     scope_rows: Dict[str, Json] = {}
     functional_rows: List[Json] = []
@@ -252,6 +252,17 @@ def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
     if not metric_names:
         raise _xml_error(xml_path, "session.xml contains no builtin metric definitions")
 
+    return metric_names, scope_rows, functional_rows, assertion_rows
+
+
+def functional_evidence_rows(xml_path: Path) -> List[Json]:
+    """Retain both TYPE and instance rows when checking an omitted brief report."""
+    _, _, rows, _ = _read_xml_rows(xml_path)
+    return _select_functional_summary_rows(rows) + [row for row in rows if row.get("instance")]
+
+
+def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
+    metric_names, scope_rows, functional_rows, assertion_rows = _read_xml_rows(xml_path)
     xml_instances = tuple(sorted(scope_rows))
     xml_instance_parent = {
         name: row["parent"] for name, row in scope_rows.items()

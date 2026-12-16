@@ -21,6 +21,7 @@ EXPECTED_VDBS = (
     "full_case1",
     "full_case2",
     "full_case1_repeat",
+    "full_covered",
     "full_combined",
     "full_merged",
     "full_merged_same",
@@ -120,6 +121,9 @@ def probe(resources: Path) -> None:
         "full_case1", "full_case2", "full_combined", "full_merged",
         "full_merged_same",
     )}
+    complete = _group_ratio(_summary(resources, "full_covered"))
+    if not complete or not complete[1] or complete[0] != complete[1]:
+        raise RuntimeError(f"full_covered must have nonempty complete group coverage: {complete}")
     case1_line = _instance_ratio(full["full_case1"], "Line")
     case2_line = _instance_ratio(full["full_case2"], "Line")
     merged_line = _instance_ratio(full["full_merged"], "Line")

@@ -286,6 +286,10 @@
               "maxItems": 100000,
               "type": "array"
             },
+            "detail.entry_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
             "detail.error_layer": {
               "maxLength": 65536,
               "minLength": 1,
@@ -486,6 +490,14 @@
               "maxLength": 65536,
               "minLength": 1,
               "type": "string"
+            },
+            "detail.max_bytes": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "detail.max_entries": {
+              "minimum": 1,
+              "type": "integer"
             },
             "detail.max_items": {
               "minimum": 0,
@@ -742,6 +754,10 @@
               "maxLength": 65536,
               "minLength": 1,
               "type": "string"
+            },
+            "detail.size_bytes": {
+              "minimum": 0,
+              "type": "integer"
             },
             "detail.source_file": {
               "maxLength": 65536,

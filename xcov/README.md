@@ -164,7 +164,8 @@ hash、URG 绝对路径/release/文件身份、固定 argv、parser/cache versio
 per-key claim 保证同 key 并发 miss 只执行一次 URG，完成后经 fsync 和 atomic rename
 发布。容量采用 `best_effort_soft_admission`：cold build 只检查当时已发布 entry，不为
 其它 key 的 staging 预留条目或字节，因此不同 key 同时 cold miss 时可超过配置阈值；
-超限后新的 cold miss 返回 `XCOV_CACHE_CAPACITY_EXCEEDED`，warm hit 仍可读取，直到显式
+超限后新的 cold miss 返回 `XCOV_CACHE_CAPACITY_EXCEEDED`，错误保留 `detail.entry_count`、
+`detail.max_entries`、`detail.size_bytes` 和 `detail.max_bytes`。warm hit 仍可读取，直到显式
 维护清理 immutable entry。该阈值不是并发 hard bound，也不会在 action 热路径自动驱逐。
 损坏 entry
 隔离后重建，超过 24 小时的 abandoned staging 才清理。`session.status` 的
@@ -470,7 +471,18 @@ Line 与 condition detail 使用 v2 分组合同：line 只列出存在缺口的
 组合。Branch v2 支持 if/case/casez/casex/ternary decision，连续赋值三目可独立成组，
 过程内三目保留在所属 decision path。三类 XOUT 的 uncovered 表都不重复输出固定 status。
 
-`export.functional_coverage` 与 `export.assert` 保持各自既有合同。
+在显式 `urg` 后端，模块归属只依据 `Module self-instances` 表。`Parent` 和 `Subtrees`
+中的引用不参与匹配，实例名末尾的 `(x)` 和 `(X)` 作为排除注记处理。
+Line 支持 `.svi` 接口源码。Branch 还可用 `ID/LINE` 表核对三目条件与源码行，
+跳过不可达、排除及非法状态，保留后续未覆盖行。Toggle 按位解析多维数组
+`Other bits of`，扣除同一表内已显式列出的位，核对缺失边沿总数。
+
+`export.functional_coverage` 通常保留 `grpinfo.txt`。若 URG 成功但省略此文件，
+仅在当前 VDB 和 EL 与已验证的缓存一致、所选 TYPE 与实例的点及 cross 都有完整的
+整数计数、可覆盖总数非零且无缺口时，才发布空的 `functional.json` 与 `functional.xout`。
+输出目录同时保存原始 `functional_summary.xml` 和 `functional_empty_proof.json`，
+后者含选择范围、摘要 SHA-256 与明细计数。无法证明时返回 `URG_ARTIFACT_MISSING`。
+已有但为空或异常的文件不能代替有效报告。
 
 ## XOUT 输出
 
@@ -588,7 +600,8 @@ XVERIF_TEST_EXECUTION_ENV=host .conda-xverif/bin/pytest \
 XVERIF_TEST_EXECUTION_ENV=host .conda-xverif/bin/pytest --xverif-gate regression -n auto
 ```
 
-`xcov.coverage_matrix` 使用 `xcov.coverage_matrix` fixture 覆盖不同用例、同用例重复、
+`xcov.coverage_matrix` 的 `full_merged` 保留 4 个交叉缺口，`full_covered` 遍历所有 8 种
+组合。两者分别验证缺口导出与零缺口证据。该 fixture 还覆盖不同用例、同用例重复、
 code-only、functional-only 和 mixed merge，并对 `ucapi` 与 `urg` 后端逐项对比。
 `xcov.cpp_parity` 对比 C++/UCAPI 与 Python `urg` 参考后端；当前收尾基线为
 `xcov.unit` 179、`xcov.cpp_parity` 3、`xcov.cpp_actions` 99 个用例、`xcov.cpp_capability` 32 个用例。已知限制以
