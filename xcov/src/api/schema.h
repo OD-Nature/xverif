@@ -26,6 +26,7 @@ public:
     const nlohmann::json& stdio_quit_schema() const { return stdio_quit_; }
 
     void validate_request(const nlohmann::json& req) const;
+    nlohmann::json stdio_request_schema(const std::string& action) const;
     void validate_stdio_request(const nlohmann::json& req) const;
     void validate_response(const std::string& action, const nlohmann::json& rsp) const;
     void validate_run_manifest(const nlohmann::json& doc) const;

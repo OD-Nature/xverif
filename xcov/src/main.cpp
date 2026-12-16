@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
         }
     }
     try {
-        xcov::Dispatcher dispatcher;
+        xcov::Dispatcher dispatcher(loop);
         if (loop) return stdio_loop(dispatcher);
         std::string text;
         if (input_arg.empty() || input_arg == "-") {

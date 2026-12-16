@@ -245,6 +245,10 @@ nlohmann::json Dispatcher::action_schema(const nlohmann::json& req) {
             throw Error("UNKNOWN_ACTION", "schema action not found",
                         detail);
         }
+    if (stdio_loop_ && kind == "request") {
+        return ok_response(req, completeness_summary(1, 1),
+                           {{"schema", catalog.stdio_request_schema(action)}});
+    }
     const nlohmann::json& schema =
         kind == "request" ? catalog.request_schema(action)
                           : catalog.response_schema(action);

@@ -196,6 +196,7 @@ struct DependencyResult {
     bool dynamic_select = false;
     bool external_input = false;
     bool had_driver_evidence = false;
+    bool modport_limit_reached = false;
 };
 
 DependencyResult collect_dependencies(npiFsdbFileHandle fsdb,
@@ -222,6 +223,10 @@ DependencyResult collect_dependencies(npiFsdbFileHandle fsdb,
             fsdb, signal_handle.get(), point.signal, point.time, options);
         for (const auto& limitation : resolved.limitations) limitations.push_back(limitation);
         if (!resolved.active.activeTime.empty()) result.active_time = resolved.active.activeTime;
+        if (resolved.modport_limit_reached) {
+            result.modport_limit_reached = true;
+            return result;
+        }
 
         bool has_active_assignment = false;
         bool has_active_control = false;
@@ -540,6 +545,11 @@ public:
 
             DependencyResult dependency_result =
                 collect_dependencies(g_fsdb_file, chain.current, limitations);
+            if (dependency_result.modport_limit_reached) {
+                stop_chain(chain, "limit", "max_modport_boundaries", false);
+                chains[index] = chain;
+                continue;
+            }
             Json hop = {
                 {"index", static_cast<int>(chain.hops.size())},
                 {"chain_id", chain.chain_id},

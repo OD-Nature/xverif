@@ -99,6 +99,7 @@ struct ActiveTraceResolveResult {
     int count = 0;
     bool precise_time_found = false;
     bool ambiguous = false;
+    bool modport_limit_reached = false;
     std::string active_time;
     std::string evidence_source = "fsdb_precise_time_static_trace";
     int static_candidate_count = 0;
@@ -142,6 +143,12 @@ inline bool is_assignment_like_statement(const drvLoadStmt_s& stmt) {
     return kind == "assignment" || kind == "force";
 }
 
+inline bool same_driver_statement(const drvLoadStmt_s& a, const drvLoadStmt_s& b) {
+    return a.useHdl && b.useHdl && npi_compare_objects(a.useHdl, b.useHdl) == 1 &&
+           ((!a.scopeHdl && !b.scopeHdl) ||
+            (a.scopeHdl && b.scopeHdl && npi_compare_objects(a.scopeHdl, b.scopeHdl) == 1));
+}
+
 inline ActiveTraceResolveResult resolve_active_driver_precise(
     npiFsdbFileHandle fsdb,
     npiHandle signal_hdl,
@@ -173,9 +180,52 @@ inline ActiveTraceResolveResult resolve_active_driver_precise(
         return result;
     }
 
+    // L1 stops at interface modport declarations even with pass-through enabled.
+    // Expand explicit connections before checking activity. A declaration
+    // supplies connectivity evidence but cannot drive the net by itself.
+    std::vector<size_t> expanded_modports;
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        const auto& candidate = candidates[index];
+        if (!candidate.useHdl || npi_get(npiType, candidate.useHdl) != npiMpPort)
+            continue;
+        if (std::any_of(expanded_modports.begin(), expanded_modports.end(), [&](size_t prior) {
+                return same_driver_statement(candidates[prior], candidate);
+            }))
+            continue;
+        if (expanded_modports.size() >= 64) {
+            result.modport_limit_reached = true;
+            result.static_candidate_count = static_cast<int>(candidates.size());
+            result.limitations.push_back("modport driver expansion exceeded 64 boundaries");
+            return result;
+        }
+        expanded_modports.push_back(index);
+        drvLoadStmtVec_t connected;
+        npi_trace_driver_by_hdl2(candidate.useHdl, connected, true, nullptr, options);
+        // An input modport reports itself plus its connected interface signal.
+        // Those handles are explicit connectivity from L1, not guessed RHS names.
+        const int direction = npi_get(npiDirection, candidate.useHdl);
+        if (direction == npiInput || direction == npiInout) {
+            for (auto signal : candidate.sigHdlVec) {
+                if (!signal || npi_compare_objects(signal, candidate.useHdl) == 1) continue;
+                drvLoadStmtVec_t upstream;
+                npi_trace_driver_by_hdl2(signal, upstream, true, nullptr, options);
+                connected.insert(connected.end(), upstream.begin(), upstream.end());
+            }
+        }
+        // Appending may invalidate candidate. Use only connected and indices from here.
+        for (const auto& item : connected) {
+            if (!item.useHdl) continue;
+            const bool duplicate = std::any_of(candidates.begin(), candidates.end(),
+                [&](const drvLoadStmt_s& existing) { return same_driver_statement(existing, item); });
+            if (!duplicate) candidates.push_back(item);
+        }
+    }
+    result.static_candidate_count = static_cast<int>(candidates.size());
+
     int active_assignment_count = 0;
     for (const auto& candidate : candidates) {
         if (!candidate.useHdl) continue;
+        if (npi_get(npiType, candidate.useHdl) == npiMpPort) continue;
         int active_rc = npi_check_active_handle(candidate.useHdl, result.active_time.c_str());
         if (active_rc != 1) continue;
         result.active.drvLoadStmtVec.push_back(candidate);

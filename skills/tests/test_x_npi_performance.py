@@ -131,7 +131,8 @@ def test_x_npi_large_vdb_exclusion_scans_only_selected_metric(
 ) -> None:
     resources = xverif_fixture("xcov.large_summary")
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SKILL / "scripts")
+    # Bind xcov.native to the worker built in this checkout.
+    env["PYTHONPATH"] = os.pathsep.join((str(SKILL / "scripts"), str(ROOT / "xcov")))
     proc = subprocess.run(
         [
             sys.executable,

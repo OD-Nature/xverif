@@ -20,7 +20,8 @@ description: >
 > `exclude.functional.*` action；不支持 module selector。递归 instance 只依据 VDB/URG XML
 > 真实层次，remove 只依据 session 已记录的 exact ownership。
 > xcov 默认 `XVERIF_XCOV_BACKEND=ucapi`（C++，直接读 UCAPI，需自行构建
-> `xcov/bin/xcov` 并自备 Verdi/UCAPI）；显式 `urg` 保留 Python/URG + pynpi 旧路径。
+> `xcov/bin/xcov` 并自备 Verdi/UCAPI）。显式 `urg` 使用 Python/URG，首次执行
+> exclusion 时启动该 VDB 专用的原生 NPI worker。
 
 ## 任务路由
 
@@ -34,6 +35,7 @@ description: >
 | SVA temporal semantics | [xsva](references/xsva.md) |
 | 按项目采样规则取得 TSV，按顺序查第一笔差异 | [xwaveform compare 工作流](references/workflows/waveform-compare.md) |
 | `list.export` 后渲染 JPG/stats | [xwaveform workflow](references/workflows/waveform-render.md) |
+| 生成或修复 Verdi/nWave RC、枚举名称显示 | [RC 生成](references/xdebug/rc-generate.md) |
 | 全量 xdebug action 的用途和合同入口 | [全量 action 索引](references/generated/xdebug-actions.md) |
 | MCP/CLI 请求包装 | [surface 选择](references/core/execution-model.md) |
 | XOUT/JSON 输出选择 | [token-first 输出策略](references/core/output-formats.md) |
@@ -45,6 +47,10 @@ full64 URG helper，不能启动 NPI 全树遍历。xcov 默认 `ucapi` 后端�
 需要直接 UCAPI/C++ probe 时读 x-npi 的 `ucapi/SKILL.md`。x-npi 的 coverage NPI 仅用于
 exclusion target 必要遍历和 EL load/set/save/unload。安装、LSF/Slurm、transport、timeout、session 运维使用
 `xverif-admin`；项目长期知识使用 `xwiki`。
+
+生成 nWave `.rc` 必须先编写 JSON 配置，再由脚本调用 `nwave.rc.generate`，不要手写 RC。
+默认省略信号 `radix`，保留枚举名称；类型未确认时也保留默认，不能对全部信号批量套用 hex。
+仅对确认的地址、数据等普通数值信号按需指定 radix；用户明确要求枚举显示数字时按其要求设置。
 
 ## 标准流程
 
@@ -71,6 +77,9 @@ exclusion target 必要遍历和 EL load/set/save/unload。安装、LSF/Slurm、
    同时报告 canonical 完整性字段并保留 action-specific status 与 unknowns。
 9. xcov exclusion 任务严格遵循“可选加载 exclusion、查询摘要、导出具体缺口、补激励或带
    reason 排除、复查、先导出 CSV 再导出 EL、最后关闭 session”的流程；详见 xcov reference。
+   显式使用 `urg` 时，`functional_coverage.summary` 返回 TYPE 分数，`scope.summary` 和
+   `metrics.list` 的功能覆盖率按 XML Group 计数比计算，可能包含权重。代码覆盖摘要覆盖子树，代码明细只看所选实例自身。
+   明细解析失败时保留 `diagnostic_path` 指向的原始报告。多份 VDB 须先显式合并再查询。
 
 ## 禁止事项
 

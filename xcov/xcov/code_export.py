@@ -95,8 +95,9 @@ def _section(
             return ""
         if module == "unknown" or not _module_has_only_target(text, module, scope):
             raise CoverageExportParseError(metric, scope, "target instance detail section is missing")
+        # Horizontal whitespace only: the next line may be the FSM summary.
         pattern = re.compile(
-            rf"^{heading} Coverage for Module : {re.escape(module)}(?:\s|\().*$",
+            rf"^{heading} Coverage for Module : {re.escape(module)}(?:[ \t(][^\r\n]*)?\r?$",
             re.MULTILINE,
         )
         match = pattern.search(text)
@@ -177,7 +178,7 @@ def _logical_terms(expression: str) -> List[str]:
 
 
 def _not_covered_vectors(block: str) -> Tuple[List[int], List[List[str]]]:
-    header = re.search(r"^\s*((?:-\d+-\s+)+)Status\s*$", block, re.MULTILINE)
+    header = re.search(r"^[ \t]*((?:-\d+-[ \t]+)+)Status[ \t]*\r?$", block, re.MULTILINE)
     if not header:
         return [], []
     ids = [int(value) for value in re.findall(r"-(\d+)-", header.group(1))]
@@ -221,7 +222,7 @@ def _condition_terms(label_line: str, annotation_line: str, ids: List[int]) -> L
         raise CoverageExportParseError("condition", "", "condition expression label is missing")
     expression = label.group(1)
     expression_column = label.start(1)
-    spans = list(re.finditer(r"-+(\d+)-+", annotation_line))
+    spans = list(re.finditer(r"(?<!\S)-*(\d+)-*(?=\s|$)", annotation_line))
     by_id: Dict[int, str] = {}
     for span in spans:
         start = max(0, span.start() - expression_column)
@@ -334,8 +335,112 @@ def _assignment_rhs(source: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
+def _balanced_condition(source: str, opening: int) -> str:
+    depth = 0
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[()]', source[opening:]):
+        if token.group() == "(":
+            depth += 1
+        elif token.group() == ")":
+            depth -= 1
+            if depth == 0:
+                return source[opening + 1:opening + token.start()].strip()
+    raise CoverageExportParseError("branch", "", "branch condition is incomplete")
+
+
+def _ternary_predicate(prefix: str) -> str:
+    # Stop at the enclosing group, assignment or preceding ternary arm; retain
+    # balanced calls, concatenations and indices inside the predicate itself.
+    tokens = list(re.finditer(r'"(?:\\.|[^"\\])*"|===|!==|==|!=|<=|>=|::|[^\s]', prefix))
+    stack: List[str] = []
+    begin = 0
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for token in reversed(tokens):
+        value = token.group()
+        if value in pairs:
+            stack.append(pairs[value])
+        elif value in {"(", "[", "{"}:
+            if not stack:
+                begin = token.end()
+                break
+            if stack.pop() != value:
+                raise CoverageExportParseError("branch", "", "unbalanced ternary predicate")
+        elif not stack and value in {"?", ":", ";", ",", "="}:
+            begin = token.end()
+            break
+    predicate = _strip_balanced_outer_parens(prefix[begin:].strip())
+    if stack or not predicate:
+        raise CoverageExportParseError("branch", "", "branch ternary condition is missing")
+    return predicate
+
+
+def _branch_warning_terms(
+    block: str, source_files: List[str], absolute_sources: List[str],
+) -> List[Json]:
+    """Read URG's explicit expressions when generated code cannot be annotated."""
+    warning = "Warning: the following expressions can not be annotated"
+    if warning not in block:
+        return []
+    terms: List[Json] = []
+    numbered: Tuple[int, str] | None = None
+    prior_numbered: Tuple[int, str] | None = None
+    in_warning = False
+    warning_has_terms = False
+    for line in block.splitlines():
+        source_match = re.match(r"^\s*(\d+)\s+(.+)$", line)
+        if source_match or line.strip() == warning:
+            if in_warning and not warning_has_terms:
+                raise CoverageExportParseError("branch", "", "branch warning expression table is empty")
+            if source_match:
+                prior_numbered, numbered = numbered, (
+                    int(source_match.group(1)), source_match.group(2).strip(),
+                )
+                in_warning = False
+                continue
+            if numbered is None:
+                raise CoverageExportParseError("branch", "", "branch warning source is missing")
+            in_warning, warning_has_terms = True, False
+            continue
+        if not in_warning or not line.strip():
+            continue
+        expression_match = re.fullmatch(r"\s*-(\d+)-\s+(\(.+\))\s*\?\s*\.\.\.;\s*", line)
+        if not expression_match:
+            raise CoverageExportParseError("branch", "", "branch warning expression is unsupported")
+        predicate = expression_match.group(2)
+        expression = _balanced_condition(predicate, 0)
+        if not expression or predicate[1:-1].strip() != expression:
+            raise CoverageExportParseError("branch", "", "branch warning predicate is malformed")
+        line_no, source = numbered
+        if "?" not in source:
+            raise CoverageExportParseError("branch", "", "branch warning source is unsupported")
+        at_line = line_no
+        start_line = line_no
+        if prior_numbered and prior_numbered[1].rstrip().endswith(("=", "<=", ">=")):
+            start_line = prior_numbered[0]
+        if not source.split("?", 1)[0].strip():
+            if prior_numbered is None:
+                raise CoverageExportParseError("branch", "", "branch warning source is incomplete")
+            at_line = start_line = prior_numbered[0]
+        term_id = int(expression_match.group(1))
+        terms.append({
+            "id": term_id,
+            "marker": f"-{term_id}-",
+            "kind": "ternary",
+            "at": _at(source_files, at_line),
+            # Keep elaborated indices from URG, not the source's genvar name.
+            "expression": expression,
+            "source": _source_statement(
+                absolute_sources[0] if len(absolute_sources) == 1 else None, start_line,
+            ),
+        })
+        warning_has_terms = True
+    if in_warning and not warning_has_terms:
+        raise CoverageExportParseError("branch", "", "branch warning expression table is empty")
+    return terms
+
+
 def _branch_terms(block: str, source_files: List[str], absolute_sources: List[str]) -> List[Json]:
     terms: List[Json] = []
+    warning_terms = _branch_warning_terms(block, source_files, absolute_sources)
     source_lines = block.splitlines()
     prior_numbered: Tuple[int, str] | None = None
     for index, line in enumerate(source_lines):
@@ -346,21 +451,42 @@ def _branch_terms(block: str, source_files: List[str], absolute_sources: List[st
         if index + 1 >= len(source_lines):
             continue
         marker_ids = [int(value) for value in re.findall(r"-(\d+)-", source_lines[index + 1])]
+        warning_ids = {
+            term["id"] for term in warning_terms
+            if term["at"] == _at(source_files, line_no)
+        }
+        all_ids = sorted(set(marker_ids) | warning_ids) if warning_ids else marker_ids
         for term_id in marker_ids:
             case_match = re.search(r"\b(casez|casex|case)\s*\((.+)\)", source)
-            if_match = re.search(r"\bif\s*\((.+)\)", source)
+            if_match = re.search(r"\bif\s*\(", source)
+            condition_source = source
+            if if_match:
+                # URG prints continuation lines between the marker and body.
+                for continuation in source_lines[index + 1:]:
+                    try:
+                        _balanced_condition(condition_source, if_match.end() - 1)
+                        break
+                    except CoverageExportParseError:
+                        pass
+                    numbered_continuation = re.match(r"^\s*(\d+)\s+(.+)$", continuation)
+                    if numbered_continuation:
+                        condition_source += " " + numbered_continuation.group(2).strip()
             if case_match:
                 kind, expression = case_match.group(1), case_match.group(2).strip()
                 at_line = line_no
                 rendered_source = source
             elif if_match:
-                kind, expression = "if", if_match.group(1).strip()
+                kind = "if"
+                expression = _balanced_condition(condition_source, if_match.end() - 1)
                 at_line = line_no
-                rendered_source = source
+                rendered_source = condition_source
             elif "?" in source:
-                before_question = source.split("?", 1)[0].strip()
+                questions = [match.start() for match in re.finditer(r"\?", source)]
+                if len(questions) != len(all_ids):
+                    raise CoverageExportParseError("branch", "", "ternary markers do not match predicates")
+                before_question = source[:questions[all_ids.index(term_id)]].strip()
                 if before_question:
-                    expression = before_question.strip("() ")
+                    expression = _ternary_predicate(before_question)
                     at_line = line_no
                     start_line = prior_numbered[0] if prior_numbered and prior_numbered[1].rstrip().endswith(("=", "<=", ">=")) else line_no
                 elif prior_numbered:
@@ -384,7 +510,12 @@ def _branch_terms(block: str, source_files: List[str], absolute_sources: List[st
             }
             terms.append(term)
         prior_numbered = (line_no, source)
-    unique = {item["id"]: item for item in terms}
+    unique: Dict[int, Json] = {}
+    for item in terms + warning_terms:
+        existing = unique.get(item["id"])
+        if existing is not None and existing != item:
+            raise CoverageExportParseError("branch", "", "branch marker has conflicting source mappings")
+        unique[item["id"]] = item
     return [unique[key] for key in sorted(unique)]
 
 
@@ -394,7 +525,7 @@ def _branch_tables(section: str) -> List[Tuple[str, List[int], List[List[str]]]]
     for label in re.finditer(r"^Branches:\s*$", section, re.MULTILINE):
         source_block = section[cursor:label.start()]
         suffix = section[label.end():]
-        header = re.search(r"^\s*((?:-\d+-\s+)+)Status\s*$", suffix, re.MULTILINE)
+        header = re.search(r"^[ \t]*((?:-\d+-[ \t]+)+)Status[ \t]*\r?$", suffix, re.MULTILINE)
         if not header:
             raise CoverageExportParseError("branch", "", "branch status header is missing")
         ids = [int(value) for value in re.findall(r"-(\d+)-", header.group(1))]
@@ -444,6 +575,8 @@ def _branch_groups(section: str, source_files: List[str], absolute_sources: List
         by_id = {item["id"]: item for item in _branch_terms(source_block, source_files, absolute_sources)}
         if any(term_id not in by_id for term_id in ids):
             raise CoverageExportParseError("branch", "", "branch marker cannot be mapped to source")
+        if len(set(ids)) != len(ids) or set(by_id) != set(ids):
+            raise CoverageExportParseError("branch", "", "branch source markers do not match status header")
         path = []
         for term_id in ids:
             item = {key: by_id[term_id][key]

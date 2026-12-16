@@ -98,7 +98,8 @@ def test_x_npi_exclusion_helpers_against_real_vdb(
 ) -> None:
     resources = xverif_fixture("xcov.exclusion")
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SKILL / "scripts")
+    # Bind xcov.native to the worker built in this checkout.
+    env["PYTHONPATH"] = os.pathsep.join((str(SKILL / "scripts"), str(ROOT / "xcov")))
     proc = subprocess.run(
         [
             sys.executable,
@@ -155,7 +156,8 @@ def test_x_npi_csv_to_el_is_standalone_on_real_vdb(
         encoding="utf-8",
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SKILL / "scripts")
+    # Bind xcov.native to the worker built in this checkout.
+    env["PYTHONPATH"] = os.pathsep.join((str(SKILL / "scripts"), str(ROOT / "xcov")))
     proc = subprocess.run(
         [
             sys.executable,
@@ -193,7 +195,8 @@ def test_x_npi_container_cli_expands_xml_instance_and_compiles_real_vdb(
     resources = xverif_fixture("xcov.exclusion")
     report = tmp_path / "urg"
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(SKILL / "scripts")
+    # Bind xcov.native to the worker built in this checkout.
+    env["PYTHONPATH"] = os.pathsep.join((str(SKILL / "scripts"), str(ROOT / "xcov")))
     summary_proc = subprocess.run(
         [
             sys.executable, str(EXAMPLES / "coverage_summary.py"),

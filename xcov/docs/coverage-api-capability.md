@@ -1,4 +1,5 @@
 > 本文档记录 Python 参考后端（`XVERIF_XCOV_BACKEND=urg`）的 Verdi/Python NPI 能力审计。
+> 当前 URG 后端的 exclusion 操作通过独立 C++ NPI worker 执行，文中 PyNPI 签名仅作为历史能力对照。
 > 默认 C++/UCAPI 后端不依赖 pynpi 或 URG summary，公开字段仍以 `xcov.v1` schema 和
 > `xcov/README.md` 为准；本文的 NPI method/signature 细节不适用于 C++ 路径。
 
@@ -109,12 +110,13 @@ Python Coverage API 证实 coverage object 可读取：
 
 ### exclusion
 
-当前安装的 Python Coverage API 已证实：
+当前 exclusion 统一通过随 xverif 构建的原生 worker：
 
-- 新版 `cov.open(vdb, config_opt=0)`，其中
-  `cov.ConfigOpt.ExclusionInStrictMode` 用于 strict exclusion policy。
-- 旧版 `cov.open(vdb)` 由 xcov 在调用前检查签名并用于默认模式；旧版请求 strict 时
-  返回明确不支持错误，不静默忽略 strict，也不捕获 `TypeError` 重试。
+- default/strict 均调用 `npi_cov_open`；strict 使用头文件定义的
+  `npiCovExclusionInStrictMode`。V-2023.12-SP2 的 C++ 入口支持此选项，
+  同一安装的 Python 绑定并不一定暴露 `ConfigOpt` 或第二个 open 参数。
+- 不探测或兼容旧 Python 签名；worker 独占数据库和参数存储，句柄按引用计数释放，
+  SDK 自持对象在关闭时随进程回收。
 - test handle 的 `load_exclude_file(path)`、`save_exclude_file(path, mode)` 和
   `unload_exclusion()`。
 - score object 的 `has_status_excluded_at_compile_time(test)`、

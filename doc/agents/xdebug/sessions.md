@@ -2,6 +2,13 @@
 
 session 系统用于复用 daidir、fsdb、engine 和 transport 资源。session 合同错误会直接影响 MCP、stdio-loop、long-running debug 和环境排障。
 
+## UDS 地址长度
+
+长路径会使用临时目录下带用户 ID 和会话路径哈希的文件名。若仍超过
+`sockaddr_un.sun_path` 容量，将用户 ID 和会话路径合并计算为 16 个十六进制字符的完整哈希。
+仍超限时，打开会话返回 `INVALID_CONFIG`。监听、连接、注册和清理始终使用
+同一条完整路径，禁止截断或更换传输方式。
+
 ## Public Session Actions
 
 常见 action：
@@ -123,6 +130,11 @@ backend session：
 - 不复用该 session。
 - 检查 transport log 的 phase 和 endpoint。
 - 如果是沙箱网络/文件系统差异，先做 sandbox-vs-host 对照。
+
+native session 请求超时后，helper 负责终止本机 engine 并写入
+`terminated_on_timeout` tombstone。外层 watchdog 另留 5s 给启动和清理，
+不延长 transport 的 `limits.timeout_ms`；只有确认进程退出才能发布
+`cancel_state=confirmed`，远端进程仍遵循未确认的收容语义。
 
 ## MCP Session 语义
 

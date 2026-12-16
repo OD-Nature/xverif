@@ -183,6 +183,25 @@ int main() {
     char* runtime_dir = mkdtemp(runtime_storage.data());
     assert(runtime_dir != nullptr);
     const std::string runtime_home = runtime_dir;
+    // Reproduce a long pytest temporary root where the ordinary hashed
+    // filename would still be truncated by bind/connect.
+    const auto root = test_temp_root();
+    // The MCP action smoke test uses an 89-byte temporary directory.
+    assert(root.size() <= 82);
+    auto nested_storage = test_temp_template(std::string(82 - root.size(), 'd') + "XXXXXX");
+    char* nested_dir = mkdtemp(nested_storage.data());
+    assert(nested_dir != nullptr);
+    const std::string nested = nested_dir;
+    setenv("XVERIF_TEST_TMPDIR", nested.c_str(), 1);
+    const std::string compact = xdebug_core::socket_path(config, "case_a");
+    assert(compact.size() == nested.size() + 1 + 16);
+    assert(compact.size() < sizeof(sockaddr_un::sun_path));
+    assert(compact.find(nested + "/") == 0);
+    assert(compact != xdebug_core::socket_path(config, "case_b"));
+    assert(compact == xdebug_core::socket_path(config, "case_a"));
+    assert(xdebug_core::connect_uds(std::string(sizeof(sockaddr_un::sun_path), 'x')) < 0);
+    assert(errno == ENAMETOOLONG);
+    assert(rmdir(nested.c_str()) == 0);
     unsetenv("XVERIF_TEST_TMPDIR");
     setenv("HOME", runtime_home.c_str(), 1);
     assert(xdebug_core::state_root() == runtime_home + "/.xverif/xdebug");

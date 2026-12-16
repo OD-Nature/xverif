@@ -402,6 +402,9 @@
               "minLength": 1,
               "type": "string"
             },
+            "detail.automatic_retry": {
+              "type": "boolean"
+            },
             "detail.available_values": {
               "items": {
                 "maxLength": 65536,
@@ -418,6 +421,11 @@
             "detail.capacity": {
               "minimum": 1,
               "type": "integer"
+            },
+            "detail.category": {
+              "maxLength": 65536,
+              "minLength": 1,
+              "type": "string"
             },
             "detail.cause": {
               "maxLength": 65536,
@@ -476,10 +484,19 @@
               "minimum": 0,
               "type": "integer"
             },
+            "detail.diagnostic_path": {
+              "maxLength": 65536,
+              "minLength": 1,
+              "type": "string"
+            },
             "detail.did_you_mean": {
               "maxLength": 65536,
               "minLength": 1,
               "type": "string"
+            },
+            "detail.elapsed_seconds": {
+              "minimum": 0,
+              "type": "number"
             },
             "detail.empty": {
               "items": {
@@ -538,6 +555,10 @@
               "maxLength": 65536,
               "minLength": 1,
               "type": "string"
+            },
+            "detail.expected_count": {
+              "minimum": 0,
+              "type": "integer"
             },
             "detail.expected_signature": {
               "maxLength": 65536,
@@ -629,6 +650,14 @@
               },
               "type": "object"
             },
+            "detail.failure_kind": {
+              "enum": [
+                "timeout",
+                "transport"
+              ],
+              "maxLength": 65536,
+              "type": "string"
+            },
             "detail.field": {
               "maxLength": 65536,
               "minLength": 1,
@@ -640,6 +669,11 @@
               "type": "string"
             },
             "detail.group_by": {
+              "maxLength": 65536,
+              "minLength": 1,
+              "type": "string"
+            },
+            "detail.hint": {
               "maxLength": 65536,
               "minLength": 1,
               "type": "string"
@@ -732,6 +766,11 @@
               },
               "maxItems": 100000,
               "type": "array"
+            },
+            "detail.object": {
+              "maxLength": 65536,
+              "minLength": 1,
+              "type": "string"
             },
             "detail.object_type": {
               "maxLength": 65536,
@@ -878,7 +917,6 @@
               "type": "integer"
             },
             "detail.returncode": {
-              "minimum": 0,
               "type": "integer"
             },
             "detail.rollback_error": {
@@ -938,6 +976,10 @@
               "maxLength": 65536,
               "type": "string"
             },
+            "detail.stdout_tail": {
+              "maxLength": 65536,
+              "type": "string"
+            },
             "detail.strict_covered_target": {
               "type": "boolean"
             },
@@ -963,6 +1005,10 @@
               "maxLength": 65536,
               "minLength": 1,
               "type": "string"
+            },
+            "detail.timeout_seconds": {
+              "minimum": 0,
+              "type": "number"
             },
             "detail.total_count": {
               "minimum": 0,
@@ -1149,6 +1195,11 @@
             },
             "detail.value": {
               "maxLength": 65536,
+              "type": "string"
+            },
+            "detail.variable": {
+              "maxLength": 65536,
+              "minLength": 1,
               "type": "string"
             },
             "detail.vdb": {

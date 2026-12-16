@@ -71,7 +71,7 @@
       "use_when": "Find hierarchy scopes using query glob filters."
     },
     {
-      "do_not_use_when": "Do not use for hierarchy-level holes or detailed Markdown evidence.",
+      "do_not_use_when": "Do not use for detailed uncovered code objects; use export.code_coverage.",
       "handler": "_code_coverage",
       "name": "code_coverage.summary",
       "needs_session": true,
@@ -82,10 +82,10 @@
       "handler": "_functional",
       "name": "functional_coverage.summary",
       "needs_session": true,
-      "use_when": "Aggregate functional coverage at covergroup, coverpoint, cross, or bin level."
+      "use_when": "Summarize coverage by covergroup, coverpoint or cross. The URG backend reports TYPE scores separately from bin counts."
     },
     {
-      "do_not_use_when": "Do not use for the detailed assertion Markdown report.",
+      "do_not_use_when": "Do not use for detailed assertion gaps; use export.assert.",
       "handler": "_assert_report",
       "name": "assert.summary",
       "needs_session": true,
@@ -96,21 +96,21 @@
       "handler": "_export",
       "name": "export.code_coverage",
       "needs_session": true,
-      "use_when": "Write strict per-instance code-coverage JSON, XOUT, and raw URG artifacts."
+      "use_when": "Write code-coverage JSON, XOUT, and raw URG artifacts for each selected instance itself; descendants must be selected explicitly."
     },
     {
       "do_not_use_when": "Do not use for inline functional coverage rows.",
       "handler": "_export",
       "name": "export.functional_coverage",
       "needs_session": true,
-      "use_when": "Write detailed functional-coverage holes to a Markdown artifact."
+      "use_when": "Write functional-coverage gaps as JSON/XOUT. The URG backend also retains its raw report."
     },
     {
       "do_not_use_when": "Do not use for the compact assertion summary.",
       "handler": "_export",
       "name": "export.assert",
       "needs_session": true,
-      "use_when": "Write detailed assertion coverage evidence to a Markdown artifact."
+      "use_when": "Write assertion coverage gaps as JSON/XOUT. The URG backend also retains its raw report."
     },
     {
       "do_not_use_when": "Do not concatenate or parse native EL text.",

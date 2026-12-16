@@ -36,6 +36,12 @@ bool is_alias_kind(const std::string& kind) {
 
 bool is_primary_input(npiHandle signal_hdl) {
     if (!signal_hdl) return false;
+    // An interface input modport is a connection to another instance, not
+    // an external primary input. Keep tracing its explicit reference target.
+    if (npi_get(npiType, signal_hdl) == npiRefObj) {
+        NpiHandleGuard actual(npi_handle(npiActual, signal_hdl));
+        if (actual && npi_get(npiType, actual.get()) == npiMpPort) return false;
+    }
     int dir = npi_get(npiDirection, signal_hdl);
     return is_input_like_direction(dir);
 }
@@ -612,6 +618,12 @@ TraceBuildResult build_active_trace(
             result.evidence_source = resolved.evidence_source;
             result.static_candidate_count = resolved.static_candidate_count;
             result.active_check_count = resolved.active_check_count;
+        }
+        if (resolved.modport_limit_reached) {
+            result.truncated = true;
+            result.termination = "limit";
+            result.termination_detail = "max_modport_boundaries";
+            break;
         }
         if (resolved.ambiguous) {
             result.termination = "ambiguous";

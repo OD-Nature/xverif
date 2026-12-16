@@ -1083,6 +1083,13 @@ int server_main(int argc, char** argv) {
             npi_end();
             return 1;
         }
+        if (strlen(g_sock_path) >= sizeof(sockaddr_un::sun_path)) {
+            xdebug_core::log_lifecycle_event("engine", g_session_id, "transport.uds_path_too_long", false);
+            close(g_srv_fd);
+            close_fsdb_file();
+            npi_end();
+            return 1;
+        }
         unlink(g_sock_path);
         server_debug_log("socket_path: %s", g_sock_path);
         struct sockaddr_un addr;

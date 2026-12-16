@@ -526,6 +526,10 @@ void SchemaCatalog::validate_stdio_request(const nlohmann::json& req) const {
         }
         return;
     }
+    validate_node(req, stdio_request_schema(action), "$");
+}
+
+nlohmann::json SchemaCatalog::stdio_request_schema(const std::string& action) const {
     nlohmann::json schema = request_schema(action);
     if (!schema.contains("required")) {
         schema["required"] = nlohmann::json::array();
@@ -540,7 +544,7 @@ void SchemaCatalog::validate_stdio_request(const nlohmann::json& req) const {
     if (!has_request_id) {
         schema["required"].push_back("request_id");
     }
-    validate_node(req, schema, "$");
+    return schema;
 }
 
 void SchemaCatalog::validate_response(const std::string& action,

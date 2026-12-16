@@ -17,7 +17,7 @@ xloc:
 	$(MAKE) -C xloc
 
 xcov:
-	$(MAKE) -C xcov
+	$(MAKE) -C xcov all $(if $(strip $(VERDI_HOME)),npi-worker)
 
 xwaveform:
 	$(MAKE) -C xwaveform

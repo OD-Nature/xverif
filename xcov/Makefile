@@ -74,5 +74,36 @@ $(BUILD)/%.o: %.cpp
 
 clean:
 	rm -rf $(BUILD) bin
+	rm -f libexec/xcov-npi-worker libexec/xcov-npi-worker.d libexec/.sdk-build
 
 .PHONY: all clean
+
+# Only the explicit URG exclusion path needs the vendor NPI SDK.
+# Keep the default UCAPI binary buildable on machines without those headers.
+ifneq ($(filter npi-worker libexec/xcov-npi-worker,$(MAKECMDGOALS)),)
+include $(TOP)/mk/npi.mk
+
+.PHONY: npi-worker FORCE
+npi-worker: libexec/xcov-npi-worker
+
+SDK_HOME := $(realpath $(VERDI_HOME))
+SDK_LIBRARY := $(NPI_LIB)/libNPI.so
+SDK_SIZE := $(shell stat -Lc %s '$(SDK_LIBRARY)')
+SDK_MTIME := $(shell stat -Lc %Y '$(SDK_LIBRARY)')
+
+libexec/xcov-npi-worker: src/npi_worker.cpp Makefile $(TOP)/mk/npi.mk \
+        $(TOP)/xdebug/third_party/nlohmann/json.hpp libexec/.sdk-build \
+        $(NPI_INC)/npi.h $(NPI_INC)/npi_cov.h $(SDK_LIBRARY)
+	$(CXX) -std=c++11 $(OPT) -Wall -Wextra -MMD -MP -MF $@.d $(NPI_CXXFLAGS) -I$(TOP)/xdebug/third_party \
+		-DXCOV_SDK_HOME='"$(SDK_HOME)"' -DXCOV_NPI_SIZE=$(SDK_SIZE) -DXCOV_NPI_MTIME=$(SDK_MTIME) \
+		$< -o $@ $(NPI_LDFLAGS) -pthread
+
+libexec/.sdk-build: FORCE
+	@mkdir -p libexec
+	@printf '%s\n' '$(SDK_HOME)' '$(SDK_SIZE):$(SDK_MTIME)' '$(CXX) $(OPT) $(NPI_CXXFLAGS) $(NPI_LDFLAGS)' > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+FORCE:
+-include libexec/xcov-npi-worker.d
+endif

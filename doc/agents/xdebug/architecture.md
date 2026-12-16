@@ -326,6 +326,13 @@ tracked `args`/`limits` 合并、结构化 cache error、历史 `end` 归一化�
 修改要求：
 
 - combined action 必须保留 design evidence 和 waveform time evidence。
+- NPI static driver trace 遇到 modport 边界时，沿返回的 modport 句柄继续查询驱动，
+  input/inout 还沿其显式连接句柄继续查询；interface 输入引用不视为外部 primary input。
+  扩展按对象和 scope 去重，单次解析最多展开 64 个不同边界。超过上限时，驱动、
+  驱动链或对应的 X 溯源分支以 `limit` 和 `max_modport_boundaries` 停止，
+  结果标记为 `analysis_complete=false`。
+  所有候选仍须在原信号的精确 FSDB change time 上通过 active check。
+  不假设 modport 名称在 FSDB 中存在，也不把所有静态赋值直接当作 active driver。
 - 对未解析、control-only、zero evidence 等状态要稳定表达，不要假装 resolved。
 - active driver chain 只在 `npiRhs` 明确给出直接 signal 时继续追踪。多个 active
   assignments 或多个 RHS sources 必须停止为 ambiguous，并按 statement 返回 RHS

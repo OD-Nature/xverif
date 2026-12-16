@@ -269,6 +269,12 @@ ChainResult build_chain(npiFsdbFileHandle fsdb,
             result.static_candidate_count = resolved.static_candidate_count;
             result.active_check_count = resolved.active_check_count;
         }
+        if (resolved.modport_limit_reached) {
+            result.truncated = true;
+            result.termination = "limit";
+            result.termination_detail = "max_modport_boundaries";
+            break;
+        }
         bool temporal = (active.activeTime != cur_time);
         if (temporal) result.stats.temporal_boundaries++;
 

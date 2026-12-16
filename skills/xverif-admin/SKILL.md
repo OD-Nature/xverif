@@ -37,7 +37,9 @@ description: >
 - 默认 `XVERIF_XCOV_BACKEND=ucapi`：`tools/xcov` 执行 `xcov/bin/xcov`，需要先
   `make -C xcov`，并安装 Verdi UCAPI runtime/license；C++ 二进制不存在时直接报错，
   不自动切 Python。
-- 显式 `XVERIF_XCOV_BACKEND=urg` 才走 Python/URG + pynpi；URG cache、URG LSF、
+- 显式 `XVERIF_XCOV_BACKEND=urg` 才走 Python/URG。首次 exclusion 启动按 VDB 隔离的原生 NPI worker，
+  先设置 `VERDI_HOME` 并执行 `make -C xcov npi-worker`。初始化和退出见[排障说明](references/mcp/troubleshooting.md#原生-coverage-初始化等待)。
+  URG cache、URG LSF、
   `XVERIF_XCOV_URG_*` 只在该显式路径生效。
 - `VERDI_HOME`/UCAPI runtime 是默认后端的运行依赖；`VCS_HOME` 的 URG 只属于显式 urg。
 - 默认 ucapi 的 coverage 读取/exclusion 不启动 URG、不 import pynpi；不要按 URG

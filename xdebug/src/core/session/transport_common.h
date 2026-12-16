@@ -254,6 +254,10 @@ inline bool is_local_session_host(const std::string& server_host) {
 
 inline int connect_uds(const std::string& path,
                        const TransportDeadline& deadline = TransportDeadline()) {
+    if (path.size() >= sizeof(sockaddr_un::sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_un addr;

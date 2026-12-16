@@ -6,6 +6,7 @@
 #include <sstream>
 #include <cerrno>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace xdebug_core {
@@ -22,10 +23,19 @@ unsigned long long stable_path_hash(const std::string& value) {
 }
 
 std::string short_socket_path(const std::string& nominal_path) {
-    std::ostringstream oss;
-    oss << temporary_dir() << "/xdebug-" << static_cast<unsigned long long>(getuid())
-        << "-" << std::hex << stable_path_hash(nominal_path) << ".sock";
-    return oss.str();
+    const std::string dir = temporary_dir();
+    std::ostringstream key;
+    key << static_cast<unsigned long long>(getuid()) << "-"
+        << std::hex << stable_path_hash(nominal_path);
+    const std::string path = dir + "/xdebug-" + key.str() + ".sock";
+    if (path.size() < sizeof(sockaddr_un::sun_path)) return path;
+
+    // A long temporary directory can exhaust sun_path too. Include the UID
+    // in the hash input so only 16 filename bytes are needed on disk.
+    std::ostringstream compact;
+    compact << dir << "/" << std::hex << std::setw(16) << std::setfill('0')
+            << stable_path_hash(std::to_string(getuid()) + ":" + nominal_path);
+    return compact.str();
 }
 
 std::string safe_dir_prefix(const std::string& session_id) {

@@ -1,5 +1,23 @@
 # xdebug 架构说明书维护日志
 
+## 2026-12-16 长路径 UDS 一致性
+
+- 深层临时目录可能让已缩短的 socket 路径仍超过系统上限，导致连接成功但
+  `session.doctor` 报 `socket_missing`。统一约束地址长度并在启动前拒绝超长路径。
+- 工作目录仍位于状态目录的 `work/<component>` 下，先确定工作根目录再拼组件名。
+
+## 2026-12-16 nWave RC、接口驱动与超时回归
+
+- `nwave.rc.generate` 按 FSDB scope 与完整信号名区分层次和成员。普通信号与
+  表达式 alias 共用解析结果。无效 alias 返回 `SIGNAL_NOT_FOUND` 且不覆盖已有 RC。
+  每个子分组按嵌套顺序输出同名 `endSubGroup`。
+- C++ 单测、XIF 波形用例和 `xdebug.rc_arrays` 覆盖成员、数组、切片、表达式与
+  枚举进制。未指定 radix 时保留 nWave 默认显示。
+- active driver 沿 NPI 的 modport 和 input/inout 显式连接展开，按原信号的精确
+  FSDB 变化时间检查候选。真实接口用例同时检查目标赋值和未激活分支。
+- UDS 与 file 回归向测试创建的真实引擎发送 SIGSTOP，验证 helper 在现有外层
+  宽限内完成超时收容并保留 `terminated_on_timeout` 记录。
+
 ## 2026-12-06 取值中间件 S5：区间扫描与 trace/list 收口
 
 - `ClockSampleScanner`/`ClockExpressionSampleScanner` 改为

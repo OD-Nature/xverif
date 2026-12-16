@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <sstream>
 #include <string>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -374,6 +375,7 @@ std::string ensure_error_code(const SessionEnsureResult& result) {
     if (result.status == "session_id_exists") return "SESSION_ID_EXISTS";
     if (result.status == "invalid_session_id") return "INVALID_SESSION_ID";
     if (result.status == "invalid_args") return "INVALID_REQUEST";
+    if (result.status == "uds_path_too_long") return "INVALID_CONFIG";
     if (result.status == "invalid_transport") return "INVALID_REQUEST";
     if (result.status == "secure_random_unavailable")
         return "SECURE_RANDOM_UNAVAILABLE";
@@ -400,6 +402,17 @@ OrderedJson session_open_failure_details(const SessionEnsureResult& result) {
         {"startup_reason", reason},
         {"native_error_summary", summary}
     };
+    if (result.status == "uds_path_too_long") {
+        const std::string key = xdebug_core::env_raw_string("XVERIF_TEST_TMPDIR").empty()
+            ? "HOME" : "XVERIF_TEST_TMPDIR";
+        details["config_key"] = key;
+        details["config_source"] = "environment";
+        details["expected"] = "UDS socket path shorter than " +
+            std::to_string(sizeof(sockaddr_un::sun_path)) + " bytes";
+        details["next_actions"] = OrderedJson::array({
+            "Use a shorter directory for " + key + " before opening the session"
+        });
+    }
     if (npi_failure) {
         details["failure_phase"] = result.failure_phase;
         details["diagnostic_log"] = result.diagnostic_log;
@@ -534,7 +547,7 @@ OrderedJson handle_session_action(
             request_transport_options(bound_request),
             ownership_token_hash);
         if (!result.ok) return make_error(request, action, ensure_error_code(result), result.message,
-                                          true, session_open_failure_details(result));
+                                          result.status != "uds_path_too_long", session_open_failure_details(result));
         OrderedJson response = make_response(request, action);
         response["session"] = session_to_json(result.info);
         response["session"]["lifecycle_state"] =
@@ -834,7 +847,7 @@ OrderedJson handle_engine_forward(
                 action,
                 ensure_error_code(opened),
                 opened.message,
-                true,
+                opened.status != "uds_path_too_long",
                 evidence);
         }
         sid = opened.session_id;

@@ -139,6 +139,7 @@ class XcovSession:
 
     def clear_exclusions(self) -> None:
         self.set_el_path(None)
+        self.backend.invalidate_summary()
         self.exclusion_records.clear()
         self.loaded_el_without_reasons = False
         self.loaded_el_file_count = 0
