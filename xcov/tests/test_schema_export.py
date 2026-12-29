@@ -30,13 +30,14 @@ def test_exported_schema_matches_programmatic_builders():
     assert schemas.ERROR_RESPONSE == schemas.BUILT_ERROR_RESPONSE
 
 
-def test_export_check_passes():
+@pytest.mark.parametrize("tool", [EXPORT_TOOL, EXPORT_TOOL.with_name("export_actions.py")])
+def test_export_check_passes(tool):
     completed = subprocess.run(
-        [sys.executable, str(EXPORT_TOOL), "--check"],
+        [sys.executable, str(tool), "--check"],
         capture_output=True,
         text=True,
     )
-    assert completed.returncode == 0, completed.stderr
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_every_action_has_request_and_response_files():
