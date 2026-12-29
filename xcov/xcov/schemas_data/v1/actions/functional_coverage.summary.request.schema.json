@@ -1,6 +1,6 @@
 {
   "additionalProperties": false,
-  "description": "Aggregate functional coverage at covergroup, coverpoint, cross, or bin level.",
+  "description": "Summarize coverage by covergroup, coverpoint or cross. The URG backend reports TYPE scores separately from bin counts.",
   "properties": {
     "action": {
       "const": "functional_coverage.summary"
@@ -117,6 +117,7 @@
       "type": "object"
     },
     "request_id": {
+      "description": "Required for each stdio-loop request; optional for one-shot CLI requests. MCP manages this transport field.",
       "minLength": 1,
       "type": "string"
     },

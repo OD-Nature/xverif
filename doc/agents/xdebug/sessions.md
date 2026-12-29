@@ -2,6 +2,13 @@
 
 session 系统用于复用 daidir、fsdb、engine 和 transport 资源。session 合同错误会直接影响 MCP、stdio-loop、long-running debug 和环境排障。
 
+## UDS 地址长度
+
+会话目录过长时，用临时目录和会话路径哈希缩短 socket 地址。若临时目录本身过长，
+沿用系统临时目录中属于当前用户的私有子目录（0700）。最终路径仍超过
+`sockaddr_un.sun_path` 容量时，`session.open` 在启动 engine 前返回 `INVALID_CONFIG`。
+绑定、连接、健康检查和清理使用同一完整路径，禁止截断或切换 transport。
+
 ## Public Session Actions
 
 常见 action：

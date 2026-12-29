@@ -280,13 +280,17 @@ def build_entry(
                     env=child_env,
                     dry_run=dry_run,
                 )
+            goals = ["all"]
+            if (child_env.get("XVERIF_XCOV_BACKEND") == "urg"
+                    and "XVERIF_XCOV_NPI_WORKER" not in entry.env):
+                goals.append("npi-worker")
             _run_make(
                 [
                     "make",
                     f"-j{jobs}",
                     "-C",
                     str(build_source / "xcov"),
-                    "all",
+                    *goals,
                     *make_vars,
                 ],
                 cwd=build_source,

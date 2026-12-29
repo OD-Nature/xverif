@@ -67,7 +67,7 @@ coverage database session、VDB/NPI handle、scope/cache/query 状态由 xcov �
 | 组件 | 要求 |
 |---|---|
 | GCC | **5.0+** |
-| Python | **3.11+**（`pip install "mcp[cli]"`） |
+| Python | **3.11+**（`pip install "mcp[cli]<2"`；当前入口使用 1.x 的 FastMCP） |
 | Verdi | 当前基于 **V-2023.12-SP2** 开发与测试 |
 | NPI | 随 Verdi 版本不同可能存在 API 参数差异 |
 
@@ -225,7 +225,7 @@ session 空闲最长存活时间看 `XDEBUG_SESSION_IDLE_TIMEOUT_SEC`（默认 8
 ```
 
 替换说明：
-- `<conda-env>`：安装了 `mcp[cli]` 的 Python 3.11 环境路径
+- `<conda-env>`：安装了 `mcp[cli]<2` 的 Python 3.11 环境路径
 - `<xverif>`：xverif 仓库根目录
 - `<verdi-install>`：Synopsys Verdi 安装根目录
 - `<lsf-install>`：LSF 安装根目录
@@ -555,6 +555,8 @@ symlink、非当前用户 owner 和非 `0600` 文件。
 
 - 批量或单版本编译：`python tools/build_toolchains.py --config /path/to/toolchains.json`（支持 `--only <key>`、`build.source_dir`、`build.patch` 隔离打补丁构建，并自动执行 `xcov/tools/check_ucapi_abi.py`）。
 - 现场预检与探测：`tools/xverif-toolchain-doctor --config /path/to/toolchains.json --check-abi --probe /path/to/simv.daidir --probe /path/to/waves.fsdb`。
+- 安装目录省略发行字母时，`2023.12-SP2` 可以匹配 `V-2023.12-SP2`。先匹配完整原文，多个发行前缀有歧义时报错。不同补丁级别不合并。
+- 在条目 `env` 中指定 `XVERIF_XCOV_BACKEND=urg` 时，批量构建会把专用 NPI worker 放在该版本的 `libexec/` 下。独立部署时可在该条目中用 `XVERIF_XCOV_NPI_WORKER` 指定可执行文件的绝对路径。不会继承其它版本的 worker 路径和 `XVERIF_XCOV_VERDI_HOME`。
 - 路由规则：有 `daidir` 时以 `daidir` 版本为准，仅 `fsdb`/`.vf` 时直接读 FSDB 前 16KB 未压缩头，`.vdb` 读 `.vdb_version`/`vcmArguments.xml`；优先精确匹配 `(vcs, verdi)` 对，不在配置内时给出 warning 并尝试按 `vcs_version` 匹配打开；SDK-free CLI 将 warning 写日志并输出到 `stderr`（不污染 `stdout` JSON/XOUT）。
 
 ## 环境变量
@@ -604,6 +606,9 @@ symlink、非当前用户 owner 和非 `0600` 文件。
 | `XVERIF_LSF_CLI_FAKE_LSF` | 仅 SDK-free LSF CLI namespace 的显式 fake LSF，严格布尔 `0|1` |
 | `XVERIF_LSF_CLI_CONFIG` | 覆盖 SDK-free 环境配置路径；默认入口同目录 `xverif_lsf.env.json` |
 | `VERDI_HOME` | Verdi 安装目录 |
+| `XVERIF_XCOV_NPI_WORKER` | 显式 URG 排除操作使用的原生 worker 绝对路径。多版本配置使用对应条目下的路径 |
+| `XVERIF_XCOV_NATIVE_INIT_TIMEOUT_SECONDS` | 显式 URG 后端的 NPI worker 握手与初始化上限，默认 120 秒，范围 (0, 3600] |
+| `XVERIF_XCOV_NATIVE_USE_MALLOC` | 可选，`0` 或 `1`，仅覆盖 URG 后端 worker 的 `VCS_USE_MALLOC`，默认继承站点设置 |
 | `LD_LIBRARY_PATH` | 需包含 `<verdi-install>/share/NPI/lib/LINUX64` |
 
 所有 timeout 变量只接受无首尾空白的有限正数；布尔或 timeout 配置非法时立即返回明确错误。MCP 与 SDK-free LSF CLI 的 fake LSF 开关互不别名，也不会在启动、请求或 cleanup 失败时自动切换 backend。

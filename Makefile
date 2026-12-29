@@ -4,7 +4,7 @@ CONDA_PYTHON = $(abspath .conda-xverif/bin/python)
 PYTHON ?= $(if $(wildcard $(CONDA_PYTHON)),$(CONDA_PYTHON),python3)
 XVERIF_DIST_DIR ?= $(abspath dist)
 TOOLCHAIN_ID ?= default
-DIST_TOOLCHAIN_DIR = $(XVERIF_DIST_DIR)/$(TOOLCHAIN_ID)
+DIST_TOOLCHAIN_DIR = $(abspath $(XVERIF_DIST_DIR))/$(TOOLCHAIN_ID)
 SKIP_UCAPI_ABI_CHECK ?= 0
 
 all: xdebug xbit xentry xloc xsva xcov xwaveform
@@ -25,7 +25,7 @@ xsva:
 	$(MAKE) -C xsva
 
 xcov:
-	$(MAKE) -C xcov
+	$(MAKE) -C xcov all $(if $(strip $(VERDI_HOME)),npi-worker)
 
 xwaveform:
 	$(MAKE) -C xwaveform
@@ -37,7 +37,7 @@ dist-xcov:
 	@if [ "$(SKIP_UCAPI_ABI_CHECK)" != "1" ] && [ -n "$${VCS_HOME:-}" ] && [ -f "$${VCS_HOME}/linux64/include/covdb_user.h" ]; then \
 		$(MAKE) -C xcov ucapi-abi-check VCS_HOME="$${VCS_HOME}"; \
 	fi
-	$(MAKE) -C xcov TOOLCHAIN_ID="$(TOOLCHAIN_ID)" OUT_DIR="$(DIST_TOOLCHAIN_DIR)"
+	$(MAKE) -C xcov TOOLCHAIN_ID="$(TOOLCHAIN_ID)" OUT_DIR="$(DIST_TOOLCHAIN_DIR)" all $(if $(filter urg,$(XVERIF_XCOV_BACKEND)),npi-worker)
 
 dist: dist-xdebug dist-xcov
 	@mkdir -p "$(DIST_TOOLCHAIN_DIR)"

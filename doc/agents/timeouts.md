@@ -14,7 +14,8 @@
 agent / MCP client
   └─ xverif-mcp（MCP stdio server，长驻；拥有若干 managed session）
        ├─ direct: tools/xdebug|x|cov --stdio-loop（独立进程组）
-       │    └─ xdebug detached engine（setsid，持有 FSDB/NPI 句柄）
+       │    ├─ xdebug detached engine（setsid，持有 FSDB/NPI 句柄）
+       │    └─ xcov URG 后端的 NPI worker（首次 exclusion 启动，同进程组，每个 VDB 独立）
        ├─ lsf:    bsub -I ... --stdio-loop（独立进程组 + LSF job，带 -W）
        └─ slurm:  salloc ... -- xdebug|x|cov --stdio-loop（独立进程组 + Slurm job，带 -t）
   └─ xdebug_lsf / xcov_lsf / xdebug_slurm / xcov_slurm（SDK-free CLI，短命）
@@ -23,8 +24,9 @@ agent / MCP client
   └─ 原生 CLI（tools/xdebug、tools/xcov）one-shot：不经过 loop
 ```
 
-关键事实：**父子关系没有任何 `PR_SET_PDEATHSIG` 之类的内核兜底**，进程回收完全依赖显式
-`killpg`/`bkill` 与调停者（MCP server、manager）存活。因此每个 timeout 都必须回答两个问题：
+关键事实：除 xcov NPI worker 对其直接 owner 设置 `PR_SET_PDEATHSIG` 外，父子关系没有
+通用内核兜底；整体进程回收仍依赖显式 `killpg`/`bkill` 与调停者（MCP server、manager）存活。
+因此每个 timeout 都必须回答两个问题：
 「超时后谁负责杀」和「如果调停者已经不在，谁来兜底」。
 
 ## 2. timeout 清单
@@ -67,6 +69,12 @@ agent / MCP client
 | file claim 陈旧 | `XDEBUG_FILE_CLAIM_TIMEOUT_MS` | 600000ms | 只判 claim 失败，**不杀 worker** |
 | helper 子进程 | `limits.timeout_ms`（0=不限时） | 0 | `kill(-pid, SIGTERM)` → grace → `kill(-pid, SIGKILL)`（整组） |
 
+带 session target 的 helper 外层 watchdog 在正数 `limits.timeout_ms` 上额外预留
+5000ms，用于进程加载、超时收容及结果落盘；transport 仍使用原始请求 deadline。
+本地收容的进程等待阶梯为 50ms → SIGTERM 后 750ms → SIGKILL 后 750ms，
+不能仅给 helper 250ms 的输出宽限，否则外层会在 tombstone 写完前终止 helper。
+direct resource 不使用这段 session 宽限，仍由自身进程组和终止 grace 清理。
+
 ### 2.4 xcov
 
 | 名称 | 环境变量 | 默认 | 超时后 |
@@ -76,6 +84,28 @@ agent / MCP client
 | URG wall time | `XVERIF_XCOV_URG_WALL_TIME_SEC` | 7200s（→ `-W 120` / `-t 120`） | 内层 `bsub -K` / `salloc` job 的 runtime limit |
 | cache 构建权等待 | 无（硬编码） | 300s | 抛 `XCOV_CACHE_CLAIM_TIMEOUT`，不杀持锁者 |
 | cache 陈旧隔离 | `ABANDONED_STAGING_SECONDS` | 24h | claim/staging 移入 `quarantine/` 或删除 |
+| NPI worker 握手 / 初始化 | `XVERIF_XCOV_NATIVE_INIT_TIMEOUT_SECONDS` | 各 120s，有限 `(0,3600]` | 立即 SIGKILL 并回收 worker，返回 `NPI_WORKER_LOST`，不重试 |
+| NPI worker 请求 | 无，`RPC_TIMEOUT_SECONDS` | 每次 RPC 120s | 读写共用绝对 deadline，失败立即 kill/reap；不重放变更、不切换后端 |
+| NPI worker 后端操作 | 无，`OPERATION_TIMEOUT_SECONDS` | 600s | 同一操作的全部 RPC 共享 deadline，嵌套调用不延长；不创建 watchdog |
+| NPI worker close/end | 无，`CLOSE_TIMEOUT_SECONDS` / `STOP_TIMEOUT_SECONDS` | RPC 5s，成功响应后退出等待 5s | worker 响应后直接 `_Exit(0)`；未退出则 kill |
+| NPI worker 强制清理 | 无，`STOP_TIMEOUT_SECONDS` | KILL 后最多 5s | 回收该 owned PID，关闭私有 socketpair |
+
+URG 的已加载 EL 导出在独立 worker 中重放并复读，沿用外层操作的 600 秒期限。
+仅在复读一致且写入进程确认退出后发布。若无法确认退出，保留进程归属，
+后续导出或关闭会话时先重试清理，禁止创建第二个写入进程或自动重放变更。
+
+`xcov/xcov/native.py` 管理 `xcov/src/npi_worker.cpp`，每个数据库独立 worker，首次
+exclusion 才启动。握手核验编译 SDK 身份，然后只初始化一次 NPI、只打开一个 VDB。
+session close 等待 worker 退出；后续 session 必须新建进程。V-2023.12-SP2 的
+数据库析构会与后台 reader 竞争，因此 close/end/EOF 以进程退出收回资源，不调用
+`npi_cov_close` 或全局析构；EL 必须在退出前显式 save。
+worker 保留 owner 的 process group，因此 managed killpg/LSF job 清理继续覆盖它；
+另设 Linux parent-death SIGKILL，owner 非正常退出时即使 worker 被 SIGSTOP 也能回收。
+协议读写共享单次操作的 deadline；任何通信失败都会关闭 worker，不保留半失效会话进程。
+SIGKILL 后仍无法确认退出则返回 `NPI_WORKER_CLEANUP_UNCONFIRMED`，保留 owner 引用和
+退出清理回调供重试，不把它报成成功 close。
+本次 close/end 的超时或崩溃诊断在清理后继续返回；只有之前已失效的 worker 可显式
+close 完成会话清理。初始化被取消时也回收已经启动的 worker。
 
 ### 2.5 硬编码但不属于 timeout 的常量
 

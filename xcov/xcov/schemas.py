@@ -275,7 +275,10 @@ def _limits() -> Json:
 def _export_output() -> Json:
     return _object({
         "path": _string(min_length=1),
-        "allow_absolute_path": _bool(),
+        "allow_absolute_path": {
+            **_bool(),
+            "description": "Allow absolute syntax only; the resolved path must still be inside .xverif/xcov_exports or XVERIF_XCOV_EXPORT_ROOTS.",
+        },
     }, required=["path"])
 
 
@@ -326,7 +329,7 @@ ACTION_REQUEST_DESCRIPTIONS: Dict[str, str] = {
     "scope.children": "Enumerate direct or recursive descendants of one hierarchy scope.",
     "scope.search": "Find hierarchy scopes using query glob filters.",
     "code_coverage.summary": "Aggregate code-coverage scores by a declared grouping field.",
-    "functional_coverage.summary": "Aggregate functional coverage at covergroup, coverpoint, cross, or bin level.",
+    "functional_coverage.summary": "Summarize coverage by covergroup, coverpoint or cross. The URG backend reports TYPE scores separately from bin counts.",
     "assert.summary": "Summarize assertion attempts, successes, and basic coverage.",
     "export.code_coverage": "Write strict per-instance code-coverage JSON and XOUT artifacts.",
     "export.functional_coverage": "Write uncovered functional-coverage holes to JSON and XOUT artifacts.",
@@ -363,7 +366,10 @@ def _request(
         required.append("args")
     schema = _object({
         "api_version": {"const": "xcov.v1"},
-        "request_id": _string(min_length=1),
+        "request_id": {
+            **_string(min_length=1),
+            "description": "Required for each stdio-loop request; optional for one-shot CLI requests. MCP manages this transport field.",
+        },
         "action": {"const": action},
         "target": target or _target(),
         "args": args or _args(),
@@ -412,7 +418,7 @@ def _error_schema(action: str | None = None) -> Json:
         "detail.target_kind": _string(min_length=1),
         "detail.item": _string(min_length=1),
         "detail.strict_covered_target": _bool(),
-        "detail.atomic_result": _string(enum=["none_applied", "none_published"]),
+        "detail.atomic_result": _string(enum=["none_applied", "none_published", "rollback_failed"]),
         "detail.atomic": _bool(),
         "detail.transaction_committed": _bool(),
         "detail.requested_gap_count": _integer(0),
@@ -455,6 +461,13 @@ def _error_schema(action: str | None = None) -> Json:
         "detail.backend_type": _string(min_length=1),
         "detail.cache_dir": _string(min_length=1),
         "detail.cause_message": _string(),
+        "detail.failure_kind": _string(enum=["timeout", "transport"]),
+        "detail.elapsed_seconds": {"type": "number", "minimum": 0},
+        "detail.timeout_seconds": {"type": "number", "minimum": 0},
+        "detail.automatic_retry": _bool(),
+        "detail.diagnostic_path": _string(min_length=1),
+        "detail.hint": _string(min_length=1),
+        "detail.variable": _string(min_length=1),
         "detail.cause_type": _string(min_length=1),
         "detail.coverable": _integer(0),
         "detail.coverage_type": _string(min_length=1),
@@ -463,6 +476,9 @@ def _error_schema(action: str | None = None) -> Json:
         "detail.entry_count": _integer(0),
         "detail.error": _string(),
         "detail.exit_code": _integer(),
+        "detail.expected_count": _integer(0),
+        "detail.object": _string(min_length=1),
+        "detail.category": _string(min_length=1),
         "detail.expected_signature": _string(min_length=1),
         "detail.field": _string(min_length=1),
         "detail.failed_count": _integer(0),
@@ -473,8 +489,8 @@ def _error_schema(action: str | None = None) -> Json:
         "detail.kind": _string(min_length=1),
         "detail.coverage_kind": _string(min_length=1),
         "detail.library": _string(min_length=1),
-        "detail.max_bytes": _integer(0),
-        "detail.max_entries": _integer(0),
+        "detail.max_bytes": _integer(1),
+        "detail.max_entries": _integer(1),
         "detail.npi_units": _integer(0),
         "detail.root": _string(min_length=1),
         "detail.size_bytes": _integer(0),
@@ -505,7 +521,7 @@ def _error_schema(action: str | None = None) -> Json:
         "detail.pattern_mode": _string(min_length=1),
         "detail.parse_error": _string(min_length=1),
         "detail.report_dir": _string(min_length=1),
-        "detail.returncode": _integer(0),
+        "detail.returncode": _integer(),
         "detail.urg_execution": _object({
             "backend": _string(enum=["direct", "lsf", "slurm"]),
             "submitted": _bool(),
@@ -547,6 +563,7 @@ def _error_schema(action: str | None = None) -> Json:
         "detail.supported": _string(min_length=1),
         "detail.stderr": _string(),
         "detail.stderr_tail": _string(),
+        "detail.stdout_tail": _string(),
         "detail.test": _string(min_length=1),
         "detail.total_count": _integer(0),
         "detail.declared": _integer(0),
@@ -1672,6 +1689,9 @@ def _validate_schema_node(value: Any, path: str) -> None:
             )
         return
 
+    if "description" in value and not isinstance(value["description"], str):
+        raise SchemaValidationError(path, "description must be a string")
+
     declared_type = value.get("type")
     declared_types: List[str] = []
     if declared_type is not None:
@@ -2011,10 +2031,7 @@ def validate_stdio_request(req: Json) -> None:
                     path="$.request_id",
                 )
             return
-        schema = deepcopy(entry["request"])
-        required = schema.setdefault("required", [])
-        if "request_id" not in required:
-            required.append("request_id")
+        schema = schema_for_action(action, stdio=True)
     try:
         _validate(req, schema)
     except SchemaValidationError as exc:
@@ -2140,13 +2157,21 @@ def _validate_response_semantics(rsp: Json) -> None:
     )
 
 
-def schema_for_action(action: str, kind: str = "request") -> Json:
+def schema_for_action(action: str, kind: str = "request", *, stdio: bool = False) -> Json:
     entry = SCHEMAS.get(action)
     if not entry:
         raise KeyError(action)
     if kind not in ("request", "response"):
         raise KeyError(kind)
-    return deepcopy(entry[kind])
+    schema = deepcopy(entry[kind])
+    if kind == "request" and stdio:
+        required = schema.setdefault("required", [])
+        if "request_id" not in required:
+            required.append("request_id")
+        example = schema.get("x-correct-example")
+        if isinstance(example, dict):
+            example.setdefault("request_id", "req-example")
+    return schema
 
 
 def schema_actions() -> List[str]:

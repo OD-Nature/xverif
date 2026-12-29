@@ -18,6 +18,7 @@
 #include <cstdarg>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/un.h>
 #include <sys/time.h>
 #include <sys/syscall.h>
 #include <signal.h>
@@ -686,8 +687,14 @@ SessionEnsureResult SessionManager::ensure_session(
         return result;
     }
     if (requested_transport == "uds") {
-        session.socket_path =
-            xdebug_design_socket_path(session_name);
+        session.socket_path = xdebug_design_socket_path(session_name);
+        // The private short-path directory may be unavailable. Reject an
+        // unbindable endpoint before we start an engine or open its database.
+        if (session.socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
+            result.status = "uds_path_too_long";
+            result.message = "UDS socket path is too long for the session directory";
+            return result;
+        }
     } else if (requested_transport == "file") {
         session.file_dir = xdebug_core::file_transport_dir(
             xdebug_design_session_dir(session_name));

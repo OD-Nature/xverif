@@ -2,17 +2,21 @@
 
 `nwave.rc.generate` 根据外部 JSON 配置生成 nWave `signal.rc`。xdebug 会使用包含 fsdb 的 `session_id` 校验信号是否存在、marker 时间是否合法，然后写出 rc 文件。
 
-第一版约束：
+生成配置时默认省略信号 `radix`，尤其是枚举和类型未确认的信号。
+地址、数据可单独指定进制，用户明确要求枚举显示数字时除外。详见[枚举名称与 radix](#枚举名称与-radix)。
+
+## 配置约束
 
 - 配置文件只支持 JSON。
 - 配置里的信号路径使用点分层次，例如 `top.u.sig[3:0]`。
-- 生成 rc 时自动转成 nWave slash 路径，例如 `/top/u/sig[3:0]`。
+- 生成 rc 时根据 FSDB 的真实 scope 转换层次路径，例如 `/top/u/sig[3:0]`；结构体/union 成员保留点号，例如 `/top/u/packet.opcode`。
 - 支持 `addSignal`、`addSignal -w analog`、`addExprSig`、`addGroup/addSubGroup`、`cursor/marker/userMarker/zoom`。
 - group 配置不接受 `expanded`；生成的 `addGroup` / `addSubGroup` 固定不带 `-e`。
+- 每个子分组以同名 `endSubGroup` 闭合；嵌套与相邻子分组保持配置层次。
 - 第一条非注释 RC 语句固定为 `windowTimeUnit 1ns`；配置中不得出现 `window_time_unit`。
-- `user_markers[].time` 必须是带单位的时间字符串，生成的 `userMarker` 使用无后缀 ns 数值。
+- `cursor`、`main_marker`、`zoom` 和 `userMarker` 统一写成无后缀 ns 数值。配置中的 `user_markers[].time` 必须带单位。
 - 不写 `openDirFile` 和 `activeDirFile`。
-- 校验失败默认不写 rc；`allow_invalid:true` 才允许带 warning 生成。
+- 普通信号和表达式 alias 都必须在 FSDB 中存在。校验失败时不写入或覆盖 rc。
 
 ## JSON request
 
@@ -128,9 +132,48 @@
 ```text
 top.clk -> /top/clk
 top.u_axi.awaddr[31:0] -> /top/u_axi/awaddr[31:0]
+top.u.packet.opcode -> /top/u/packet.opcode
+top.u.packets[1].header.opcode[3:0] -> /top/u/packets[1].header.opcode[3:0]
 ```
 
-输入路径若以 `/` 开头，默认报 `RC_CONFIG_INVALID`，提示使用点分格式。
+层次与成员的边界由 FSDB 信号的 scope/full-name 元数据确定，不能把全部 `.` 替换为 `/`。
+同一路径 `top.u.packet.field`，若 `packet` 是实例，输出 `/top/u/packet/field`；若是结构体，输出 `/top/u/packet.field`。
+`expr_signals[].signals` 使用相同规则。转换只读取所选信号元数据，不扫描波形值。
+
+固定大小的 packed/unpacked 结构体数组支持整体、固定下标元素、嵌套成员和成员切片；
+二维数组及结构体内的数组成员也保留下标，例如 `top.u.matrix[1][0].header.opcode`
+和 `top.u.packets[1].words[0][7:0]`。这些路径必须已被 dump 到当前 FSDB。
+更新工具后，应由原 JSON 配置重新生成旧 RC；工具不会自动改写已经生成的文件。
+
+输入路径若以 `/` 开头，返回 `INVALID_ARGUMENT` 和 `cause_code=PARSE_FAILED`，提示使用点分格式。
+
+### 枚举名称与 radix
+
+默认省略 `radix`，生成的 `addSignal` 不覆盖 nWave 的显示方式。FSDB 保存了枚举类型时，
+首次恢复 RC 即可显示 `IDLE`、`BUSY` 等枚举名称。不要对全部信号批量设置 `radix:"hex"`：
+显式 `hex` 会生成 `-HEX`，使枚举显示为数字。普通地址、数据等信号可按需单独设置 radix，
+枚举及类型未确认的信号保持默认；不需要为此额外扫描波形值。用户明确要求枚举显示数字时，
+可以为该信号指定数字进制。例如默认保留枚举名称，同时把数据设为 hex：
+
+```json
+{
+  "groups": [{
+    "name": "StateAndData",
+    "signals": [
+      "top.u.state",
+      {"path": "top.u.data", "radix": "hex"}
+    ]
+  }]
+}
+```
+
+已有 RC 出现枚举数字时，先从原 JSON 中移除枚举信号的 `radix`，以及 `options` 中的
+`-HEX`、`-BIN` 等数字显示覆盖，再调用 `nwave.rc.generate` 重新生成；不要手改 RC。
+已打开的 Verdi/nWave 窗口可选中枚举信号，使用 **Waveform → Signal Value Radix →
+Enumerated Literal** 立即恢复文字显示，无需重新拉入波形。
+当前接口不支持 `radix:"enum"`，本机 RC 官方选项也没有 `-ENUM`，不要虚构这些参数。
+
+### 信号显示选项
 
 普通 signal：
 
@@ -201,7 +244,7 @@ addSignal -h 18 /aw_fire
 
 所有 `addExprSig` 会在第一个 group 前统一创建；expression 对应的 `addSignal -h 18` 则位于所属 group 内。
 
-`raw_expr` 只是逃生口，仅当 `allow_raw_expr:true` 时允许；`raw_expr` 不做信号校验。
+仅当 `allow_raw_expr:true` 时允许 `raw_expr`。生成器不解析这段原始表达式，配置中显式给出的 alias 仍须校验。
 
 ## 响应读取
 
@@ -215,12 +258,12 @@ addSignal -h 18 /aw_fire
 - `summary.valid`
 - `data.validation.signals`
 - `data.validation.times`
-- `data.rc_preview`
 
-失败错误码：
+失败时根据 `error.code` 和 `error.cause_code` 定位问题。
 
-- `RC_CONFIG_INVALID`
-- `RC_VALIDATION_FAILED`
-- `RC_WRITE_FAILED`
+- `CONFIG_NOT_FOUND` 或 `INVALID_JSON` 表示配置文件不可读或 JSON 格式有误。
+- `INVALID_ARGUMENT` 的 `PARSE_FAILED` 表示配置内容非法，`TIME_PARSE_FAILED` 表示时间值非法。
+- `SIGNAL_NOT_FOUND` 的 `missing_name` 指明 FSDB 中缺失的信号或表达式操作数。
+- `ACTION_FAILED` 的 `RC_PATH_RESOLUTION_FAILED` 表示路径解析失败，`WRITE_FAILED` 表示文件写入失败。
 
-默认不要把完整 rc 文本粘给用户。需要证明生成内容时优先读取 `data.rc_preview` 或生成的 rc 文件摘要（`summary.output.path`）；`args.output` 仅允许 `path`，不要传未知字段或旧 include 参数。
+根据 `summary.output.path` 读取生成的 RC 文件并提供摘要。该 action 的 `args.output` 仅支持 `path`。

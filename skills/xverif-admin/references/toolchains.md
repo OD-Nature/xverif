@@ -20,13 +20,15 @@
 - **不同版本需改源码/编译器时**：
   - 在条目的 `build` 字段配置 `cxx`、`cxxflags`、`ldflags`、`source_dir`（独立适配 `git worktree`）或 `patch`（在临时隔离副本中打补丁编译，不污染主工作树）。
   - `make clean` 不删除 `dist/`；仅显式 `make dist-clean` 或 `make dist-clean-toolchain TOOLCHAIN_ID=<key>` 清理。
-  - `xcov` 构建会自动执行 `xcov/tools/check_ucapi_abi.py` 对照目标 `$VCS_HOME/linux64/include/covdb_user.h` 校验常量，若老版本 VCS enum 漂移立即暴露。
+  - `xcov` 构建会自动执行 `xcov/tools/check_ucapi_abi.py` 对照目标 `$VCS_HOME/linux64/include/covdb_user.h` 校验常量。V-2023.12-SP2 缺少一项状态位，另有两项属性编号不同。仅在三项均未被运行代码使用且其余值一致时接受这一组合，并显示差异。
   - 运行时读取 `build_manifest.json` 仅作溯源展示，不强卡不同版本必须来自同一 git commit。
 
 ## 2. 配置与路由规则
 
 环境变量 `XVERIF_TOOLCHAINS_CONFIG` 接受 JSON 文件路径（推荐）或 inline JSON 字符串（`schema_version: "xverif-toolchains.v1"`）：
 - 条目 key 为版本号或项目组 profile 名；省略 `vcs_version`/`verdi_version` 时默认都等于 key；省略 `xdebug_bin`/`xcov_bin` 时默认取 `<dist_root>/<key>/{xdebug,xcov}`。
+- 版本号优先按原文匹配。`2023.12-SP2` 这类安装目录名可匹配 `V-2023.12-SP2`。保留补丁级别，两个不同字母前缀不等价。无前缀版本同时对应多个不同前缀时会返回 `TOOLCHAIN_AMBIGUOUS`，需要显式指定工具链。
+- 显式 `XVERIF_XCOV_BACKEND=urg` 时，批量构建还会生成 `<dist_root>/<key>/libexec/xcov-npi-worker`，首次排除才启动。若该条目的 `env.XVERIF_XCOV_NPI_WORKER` 已指定独立构建的绝对路径，则直接使用它。路由会移除父进程的该变量和 `XVERIF_XCOV_VERDI_HOME`，防止混用 SDK。
 - 探测（纯 Python、零 EDA/license 依赖）：
   - `daidir`：`debug_dump/.version`、`kdbresolverLog/compiler.log`、`*.kdb`、`.vcs.timestamp`；
   - `.fsdb`/`.vf`：解析 `.vf` 首个成员后仅读 `.fsdb` 前 16KB 未压缩头；

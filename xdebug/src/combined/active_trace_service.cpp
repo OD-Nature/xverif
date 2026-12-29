@@ -38,22 +38,14 @@ bool is_alias_kind(const std::string& kind) {
 
 bool is_primary_input(npiHandle signal_hdl) {
     if (!signal_hdl) return false;
+    // An interface input modport is a connection to another instance, not
+    // an external primary input. Keep tracing its explicit reference target.
+    if (is_ref_obj_type(npi_get(npiType, signal_hdl))) {
+        NpiHandleGuard actual(npi_handle(npiActual, signal_hdl));
+        if (actual && is_modport_port_type(npi_get(npiType, actual.get()))) return false;
+    }
     int dir = npi_get(npiDirection, signal_hdl);
     return is_input_like_direction(dir);
-}
-
-bool is_ref_obj_type(int type) {
-#ifdef npiRefObj
-    if (type == npiRefObj) return true;
-#endif
-    return type == 608;
-}
-
-bool is_modport_port_type(int type) {
-#ifdef npiMpPort
-    if (type == npiMpPort) return true;
-#endif
-    return type == 697;
 }
 
 bool is_signal_like_type(int type) {
@@ -453,13 +445,8 @@ std::vector<AliasCandidate> resolve_alias_candidates(npiHandle signal_handle,
 
     // Strategy 2a: For modport_port or ref_obj handles, try npiActual first
     // to find the directly connected signal.
-    bool is_mp_port = false;
-#ifdef npiMpPort
-    is_mp_port = (hdl_type == npiMpPort);
-#else
-    is_mp_port = (hdl_type == 697);
-#endif
-    if (is_mp_port || hdl_type == 608 /* npiRefObj */) {
+    const bool is_mp_port = is_modport_port_type(hdl_type);
+    if (is_mp_port || is_ref_obj_type(hdl_type)) {
         npiHandle actual = npi_handle(npiActual, signal_handle);
         if (actual) {
             std::string actual_name = npi_string(npiFullName, actual);
@@ -490,32 +477,6 @@ std::vector<AliasCandidate> resolve_alias_candidates(npiHandle signal_handle,
             }
         }
 
-    }
-
-    // If the signal is a ref_obj, resolve only through the explicit NPI
-    // reference relation.
-    if (candidates.empty()) {
-#ifdef npiRefObj
-        if (hdl_type == npiRefObj) {
-#else
-        if (hdl_type == 608) {  // npiRefObj value in NPI versions without the symbol
-#endif
-            // For ref_obj, the NPI full name should give us the underlying object
-            // Try to get the actual reference target
-            npiHandle ref = npi_handle(npiActual, signal_handle);
-            if (ref) {
-                std::string ref_name = npi_string(npiFullName, ref);
-                if (!ref_name.empty() && ref_name != full_name) {
-                    candidates.push_back(make_alias_candidate(
-                        signal_name,
-                        ref_name,
-                        "direct_ref",
-                        "high",
-                        "resolved ref_obj to actual target"));
-                }
-                npi_release_handle(ref);
-            }
-        }
     }
 
     return candidates;
@@ -627,6 +588,12 @@ TraceBuildResult build_active_trace(
             result.evidence_source = resolved.evidence_source;
             result.static_candidate_count = resolved.static_candidate_count;
             result.active_check_count = resolved.active_check_count;
+        }
+        if (resolved.modport_limit_reached) {
+            result.truncated = true;
+            result.termination = "limit";
+            result.termination_detail = "max_modport_boundaries";
+            break;
         }
         if (resolved.ambiguous) {
             result.termination = "ambiguous";

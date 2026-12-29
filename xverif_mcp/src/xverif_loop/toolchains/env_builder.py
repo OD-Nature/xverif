@@ -20,6 +20,8 @@ _EDA_HOME_VARS = (
     "NOVAS_HOME",
     "XVERIF_XCOV_UCAPI_LIB",
     "XVERIF_XCOV_UCAPI_HOME",
+    "XVERIF_XCOV_VERDI_HOME",
+    "XVERIF_XCOV_NPI_WORKER",
 )
 _TOOLCHAIN_VERIFIED_VARS = (
     "VERDI_HOME",
@@ -31,6 +33,8 @@ _TOOLCHAIN_VERIFIED_VARS = (
     "XVERIF_XCOV_BACKEND",
     "XVERIF_XCOV_UCAPI_LIB",
     "XVERIF_XCOV_UCAPI_HOME",
+    "XVERIF_XCOV_VERDI_HOME",
+    "XVERIF_XCOV_NPI_WORKER",
 )
 
 
@@ -109,12 +113,12 @@ def build_toolchain_env(
     source_env = dict(os.environ if base_env is None else base_env)
 
     stale_set: set[str] = set()
-    for var in ("VERDI_HOME", "VCS_HOME", "NOVAS_HOME"):
+    for var in ("VERDI_HOME", "VCS_HOME", "NOVAS_HOME", "XVERIF_XCOV_VERDI_HOME"):
         pref = _norm_prefix(source_env.get(var))
         if pref:
             stale_set.add(pref)
     for other in all_entries:
-        for var in ("VERDI_HOME", "VCS_HOME", "NOVAS_HOME"):
+        for var in ("VERDI_HOME", "VCS_HOME", "NOVAS_HOME", "XVERIF_XCOV_VERDI_HOME"):
             pref = _norm_prefix(other.env.get(var))
             if pref:
                 stale_set.add(pref)
@@ -187,6 +191,8 @@ def prepare_lsf_session_env(
     env = dict(child_env)
     key_set: set[str] = {k for k in base_keys if k}
     key_set.update(entry.env.keys())
+    # Absence also matters: a remote override must not select an unrelated SDK.
+    key_set.update(("XVERIF_XCOV_VERDI_HOME", "XVERIF_XCOV_NPI_WORKER"))
     for var in _TOOLCHAIN_VERIFIED_VARS:
         if var in env:
             key_set.add(var)

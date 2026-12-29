@@ -1,6 +1,7 @@
 #include "value_reader.h"
 
 #include "core/session/request_deadline.h"
+#include "core/npi/compat.h"
 
 #include <cstdint>
 #include <limits>
@@ -229,9 +230,20 @@ bool SignalValueReader::read_initial_values(
         out[i].key = entries[i].key;
         handles.push_back(info.handle);
     }
+    // Some L1 releases reopen relative VF members in the engine's working
+    // directory. A VCT on the already resolved virtual handle keeps the
+    // segment context and requested radix, without changing process cwd.
+    const char* path = npi_fsdb_file_property_str(npiFsdbFileName, file_);
+    const std::string name = path ? path : "";
+    const bool virtual_file = name.size() >= 3 &&
+        name.compare(name.size() - 3, 3, ".vf") == 0;
     fsdbValVec_t values;
-    if (!npi_fsdb_sig_hdl_vec_value_at(handles, time, values, format) ||
-        values.size() != handles.size()) {
+    const bool ok = virtual_file
+        ? xdebug_core::npi_sig_hdl_vec_value_at_compat(handles, time, values, format)
+        : npi_fsdb_sig_hdl_vec_value_at(handles, time, values, format) != 0;
+    if (!ok || values.size() != handles.size()) {
+        error = virtual_file ? "virtual FSDB initial VCT read failed"
+                             : "FSDB initial vector read failed";
         return false;
     }
     const char radix = format == npiFsdbHexStrVal

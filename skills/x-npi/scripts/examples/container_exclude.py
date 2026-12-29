@@ -15,7 +15,7 @@ from x_npi.container import plan_container_records, write_csv_set
 from x_npi.coverage import close_covdb, compile_csv_to_el, merged_test_handle, open_covdb
 from x_npi.exclusion_csv import FILE_NAMES, KINDS
 from x_npi.jsonio import error, ok, print_json
-from x_npi.runtime import json_stdout_quarantine, pynpi_lifecycle
+from x_npi.runtime import json_stdout_quarantine
 from x_npi.urg import export_summary, parse_summary
 
 
@@ -72,15 +72,14 @@ def main() -> int:
                     if existing.is_file() and not existing.is_symlink():
                         shutil.copy2(existing, staged_csv / FILE_NAMES[kind])
                 write_csv_set(staged_csv, records)
-                with pynpi_lifecycle([sys.argv[0]]):
-                    db = open_covdb(args.vdb, strict=args.strict)
-                    try:
-                        published = compile_csv_to_el(
-                            db, merged_test_handle(db),
-                            staged_csv, args.output_directory,
-                        )
-                    finally:
-                        close_covdb(db)
+                db = open_covdb(args.vdb, strict=args.strict)
+                try:
+                    published = compile_csv_to_el(
+                        db, merged_test_handle(db),
+                        staged_csv, args.output_directory,
+                    )
+                finally:
+                    close_covdb(db)
             csv_paths = write_csv_set(csv_root, records)
             print_json(ok("container_exclude", {"items": published}, {
                 "requested_exact_target_count": len(records),

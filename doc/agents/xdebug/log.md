@@ -1,5 +1,22 @@
 # xdebug 架构说明书维护日志
 
+## 2026-12-29 VF 分卷采样
+
+- 在 2023.12-SP2 中，L1 向量读取会相对引擎目录重开 VF 成员。扫描初始化对
+  `.vf` 直接使用已解析的 NPI 句柄和原始进制，普通 FSDB 继续使用 L1 向量读取。
+  用 `xdebug.axi_vip` 的六分卷握手记录和 `xdebug.vf_switch` 检查跨段取值。
+
+## 2026-12-29 nWave RC、接口驱动与会话回归
+
+- `nwave.rc.generate` 按 FSDB scope 和完整信号名区分层次与成员。信号和表达式 alias
+  共用解析结果，未找到信号时返回 `SIGNAL_NOT_FOUND` 并保留原 RC。嵌套子组依次闭合。
+  `xdebug.rc_arrays` 与 XIF 用例覆盖数组、切片、枚举和表达式。
+- active driver 沿 NPI 的 modport 和输入连接展开。跨 FF 的非阻塞赋值按沿前值追踪，
+  接口用例同时核对目标赋值和未激活分支。X 溯源的 tmerge 分析复用展开后的静态候选。
+- 保留长 UDS 的私有短路径策略，在启动前拒绝仍超限的路径。会话测试核对实际
+  socket 的权限、健康检查、查询及清理，并对测试自有的 UDS 和 file 引擎注入
+  SIGSTOP，检查进程内 RPC 超时收容及 `terminated_on_timeout` 记录。
+
 ## 2026-12-29 多版本 VCS/Verdi 统一编译目录与 MCP / SDK-free CLI 路由
 
 - **统一分版本产物目录与构建隔离**：根 `Makefile` 新增 `XVERIF_DIST_DIR`（默认 `dist/`）、`TOOLCHAIN_ID` 与 `dist` / `dist-xdebug` / `dist-xcov` / `dist-clean` 目标；`xdebug/Makefile` 与 `xcov/Makefile` 支持按 `TOOLCHAIN_ID` 隔离 `build/toolchains/<key>` 中间目录并支持版本级 `CXX`/`EXTRA_CXXFLAGS`/`EXTRA_LDFLAGS`。默认单版本 `make` 保持原路径零破坏，`make clean` 不删除 `dist/`。

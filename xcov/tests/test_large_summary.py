@@ -41,10 +41,10 @@ def test_large_summary_fixture_is_typed_read_only_and_cache_stable(
         "-full64", "-xml_verbose", "-format", "text", "-show", "summary",
     ]
 
-    def forbidden_npi():
-        raise AssertionError("read-only large summary must not import pynpi")
+    def forbidden_npi(*args, **kwargs):
+        raise AssertionError("read-only large summary must not start an NPI worker")
 
-    monkeypatch.setattr(backend_module, "import_pynpi", forbidden_npi)
+    monkeypatch.setattr(backend_module, "open_native", forbidden_npi)
     original_run = UrgRunner.run
     executions: list[list[str]] = []
 

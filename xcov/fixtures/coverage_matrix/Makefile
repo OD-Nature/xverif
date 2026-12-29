@@ -43,6 +43,7 @@ fixture:
 	$(call run_full,full_case1,1)
 	$(call run_full,full_case1_repeat,1)
 	$(call run_full,full_case2,2)
+	$(call run_full,full_covered,3)
 	$(call run_code,code_case1,1)
 	$(call run_code,code_case1_repeat,1)
 	$(call run_code,code_case2,2)

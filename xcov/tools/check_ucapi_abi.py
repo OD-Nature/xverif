@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -121,7 +122,27 @@ CONSTANTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _probe_source() -> str:
+# V-2023.12-SP2 has two shifted properties and no compile-time-pruned
+# status bit. Accept only this exact layout while all three remain unused.
+_LEGACY_PROPERTIES = {"kScopeName": (45, 44), "kChecksum": (51, 50)}
+_LEGACY_MISSING = "kStatusCompileTimePruned"
+
+
+def _legacy_runtime_use(src_dir: Path) -> str | None:
+    names = re.compile(r"\b(?:" + "|".join([*_LEGACY_PROPERTIES, _LEGACY_MISSING]) + r")\b")
+    for path in src_dir.rglob("*"):
+        if path.suffix not in {".cpp", ".h", ".cc", ".hpp", ".inl"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if path == src_dir / "coverage" / "ucapi_abi.h":
+            text = re.sub(r"^constexpr int k\w+ = \d+;", "", text, flags=re.MULTILINE)
+        match = names.search(text)
+        if match:
+            return f"{path.relative_to(src_dir)} uses {match[0]}"
+    return None
+
+
+def _probe_source(*, legacy: bool = False) -> str:
     lines = [
         '#include "covdb_user.h"',
         '#include "coverage/ucapi_abi.h"',
@@ -131,9 +152,17 @@ def _probe_source() -> str:
         "    int mismatches = 0;",
     ]
     for abi_name, vendor_name in CONSTANTS:
-        lines.append(
-            f"    if (xcov::ucapi::{abi_name} != static_cast<int>({vendor_name})) {{"
-        )
+        if legacy and abi_name == _LEGACY_MISSING:
+            continue
+        if legacy and abi_name in _LEGACY_PROPERTIES:
+            current, previous = _LEGACY_PROPERTIES[abi_name]
+            condition = (
+                f"xcov::ucapi::{abi_name} != {current} || "
+                f"static_cast<int>({vendor_name}) != {previous}"
+            )
+        else:
+            condition = f"xcov::ucapi::{abi_name} != static_cast<int>({vendor_name})"
+        lines.append(f"    if ({condition}) {{")
         lines.append(
             f'        std::fprintf(stderr, "MISMATCH {abi_name} vs {vendor_name}: '
             f'ucapi_abi=%d covdb_user=%d\\n", '
@@ -141,10 +170,14 @@ def _probe_source() -> str:
         )
         lines.append("        ++mismatches;")
         lines.append("    }")
+    profile = (
+        " profile=V-2023.12-SP2 unused=covdbScopeName:44/45,covdbChecksum:50/51,"
+        "covdbStatusCompileTimePruned:absent" if legacy else ""
+    )
     lines.extend(
         [
-            '    if (mismatches == 0) std::printf("UCAPI_ABI_OK checked=%d\\n", '
-            f"{len(CONSTANTS)});",
+            f'    if (mismatches == 0) std::printf("UCAPI_ABI_OK checked=%d{profile}\\n", '
+            f"{len(CONSTANTS) - int(legacy)});",
             "    return mismatches == 0 ? 0 : 1;",
             "}",
             "",
@@ -181,6 +214,14 @@ def check_ucapi_abi(
     if not (src_dir / "coverage" / "ucapi_abi.h").is_file():
         return False, f"ucapi_abi.h not found under {src_dir}"
 
+    header = header_path.read_text(encoding="utf-8", errors="replace")
+    header = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.DOTALL)
+    legacy = re.search(r"\bcovdbStatusCompileTimePruned\b", header) is None
+    if legacy:
+        usage = _legacy_runtime_use(src_dir)
+        if usage:
+            return False, f"UCAPI legacy profile cannot be used: {usage}"
+
     with tempfile.TemporaryDirectory(prefix="xcov-ucapi-abi-") as tmp:
         probe_bin = Path(tmp) / "ucapi-abi-probe"
         compile_cmd = [
@@ -197,7 +238,7 @@ def check_ucapi_abi(
         try:
             comp = subprocess.run(
                 compile_cmd,
-                input=_probe_source(),
+                input=_probe_source(legacy=legacy),
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

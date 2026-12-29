@@ -150,6 +150,12 @@ def _validate_env_map(value: object, key: str) -> dict[str, str]:
             raise ToolchainConfigError(
                 f"toolchains.{key}.env.{name} must be a string without NUL"
             )
+        if name == "XVERIF_XCOV_NPI_WORKER" and (not os.path.isabs(raw) or raw != raw.strip()):
+            raise ToolchainConfigError(
+                f"toolchains.{key}.env.{name} must be an absolute executable path"
+            )
+        if name == "XVERIF_XCOV_BACKEND" and raw not in ("ucapi", "urg"):
+            raise ToolchainConfigError(f"toolchains.{key}.env.{name} must be ucapi or urg")
         env[name] = raw
     if not (env.get("VERDI_HOME") or env.get("VCS_HOME")):
         raise ToolchainConfigError(

@@ -441,6 +441,6 @@ $(eval $(call CPP_UNIT_BINARY,test_clock_sampling_event_manager,$(BUILD)/src/wav
 cpp-unit-binaries: $(CPP_UNIT_BINARIES)
 
 clean:
-	rm -rf $(BUILD) $(LIBEXEC) $(EXE)
+	rm -rf $(BUILD) $(if $(strip $(OUT_DIR)),$(LIBEXEC)/xdebug-engine,$(LIBEXEC)) $(EXE)
 
 -include $(DEPS)

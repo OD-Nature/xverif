@@ -55,6 +55,88 @@ def test_npi_line_items_follow_score_contract(xverif_fixture):
         assert isinstance(item.get("covered"), int) and item["covered"] >= 0
         assert isinstance(item.get("coverable"), int) and item["coverable"] >= 0
 
+
+def test_npi_database_reopens_in_same_process(xverif_fixture):
+    """Closing a database must leave the process runtime usable for another VDB."""
+    from xcov.backend import NpiCoverageBackend
+
+    vdb = xverif_fixture("xcov.comprehensive") / "comprehensive.vdb"
+    snapshots = []
+    workers = []
+    for _ in range(2):
+        backend = NpiCoverageBackend(vdb=str(vdb))
+        workers.append(backend.cov.process)
+        try:
+            rows = backend.items(metrics=["line"])
+            assert rows
+            snapshots.append([
+                {key: value for key, value in row.items() if key != "coverage_ref"}
+                for row in rows
+            ])
+        finally:
+            backend.close()
+        backend.close()  # Explicit close remains idempotent.
+        assert workers[-1].poll() == 0, "session close must reap its NPI worker"
+    assert snapshots[0] == snapshots[1]
+    assert workers[0].pid != workers[1].pid
+
+
+def test_npi_worker_exits_when_owner_is_killed(xverif_fixture, tmp_path):
+    """Native SDK initialization must not disable worker parent-death cleanup."""
+    import select
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    vdb = xverif_fixture("xcov.comprehensive") / "comprehensive.vdb"
+    script = """
+import sys
+from xcov.backend import NpiCoverageBackend
+backend = NpiCoverageBackend(sys.argv[1])
+print(backend.cov.process.pid, flush=True)
+sys.stdin.read(1)
+backend.close()
+"""
+    with (tmp_path / "owner.stderr").open("w") as stderr:
+        owner = subprocess.Popen(
+            [sys.executable, "-u", "-c", script, str(vdb)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+            text=True, start_new_session=True,
+        )
+        try:
+            assert select.select([owner.stdout], [], [], 130)[0], "NPI owner did not become ready"
+            line = owner.stdout.readline()
+            assert line.strip().isdigit(), (tmp_path / "owner.stderr").read_text()[-2048:]
+            worker_pid = int(line)
+            owner.kill()
+            owner.wait(timeout=5)
+            status_path = Path(f"/proc/{worker_pid}/status")
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    status = status_path.read_text()
+                except FileNotFoundError:
+                    break
+                state = next(line for line in status.splitlines() if line.startswith("State:"))
+                if state.split()[1] == "Z":
+                    break
+                assert time.monotonic() < deadline, "NPI worker outlived its killed owner"
+                time.sleep(0.01)
+            try:
+                os.waitpid(worker_pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+        finally:
+            try:
+                os.killpg(owner.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            owner.wait(timeout=5)
+            owner.stdin.close()
+            owner.stdout.close()
+
+
 def test_multi_inst_diff_coverage(xverif_fixture):
     """u_core0 (pipeline) and u_core1 (burst) have different coverage."""
     resources = xverif_fixture("xcov.comprehensive")
@@ -119,70 +201,22 @@ def test_urg_with_elfile(xverif_fixture, tmp_path):
 
     baseline = core0_line_metric(run_urg(tmp_path / "baseline"))
 
-    from xcov.eda import import_pynpi
-    _, _ = import_pynpi()
-    from pynpi import cov, cov_l0, npisys  # noqa: F811
+    from xcov.backend import NpiCoverageBackend
     from xcov.coverage_contract import SCORE_TYPES_BY_METRIC
-
-    npisys.init(["test_el"])
-    db = cov.open(str(vdb))
+    backend = NpiCoverageBackend(str(vdb))
     try:
-        tests = db.test_handles()
-        top = db.instance_handles()[0]
-        u0 = top.instance_handles()[0]
-        owned = []
-
-        def find_covered(handle, selected_test):
-            for child in handle.child_handles():
-                owned.append(child)
-                if (
-                    child.type() in SCORE_TYPES_BY_METRIC["line"]
-                    and child.covered(selected_test) > 0
-                ):
-                    return child
-                found = find_covered(child, selected_test)
-                if found is not None:
-                    return found
-            return None
-
-        def find_in_instance(instance, selected_test):
-            metric_handle = instance.line_metric_handle()
-            if metric_handle:
-                owned.append(metric_handle)
-                target = find_covered(metric_handle, selected_test)
-                if target is not None:
-                    return target
-            for child_instance in instance.instance_handles():
-                owned.append(child_instance)
-                target = find_in_instance(child_instance, selected_test)
-                if target is not None:
-                    return target
-            return None
-
-        try:
-            selected_test = None
-            target = None
-            for candidate in tests:
-                target = find_in_instance(u0, candidate)
-                if target is not None:
-                    selected_test = candidate
-                    break
-            assert target is not None, "fixture must contain a covered line item"
-            changed = cov_l0.set_status(
-                cov_l0.StatusExcludedAtReportTime,
-                target.cps_obj,
-                selected_test.cps_obj,
-                1,
-            )
-            assert changed not in (0, False), "NPI should accept the covered exclusion"
-            el_path = tmp_path / "test.el"
-            cov_l0.save_exclude_file(selected_test.cps_obj, str(el_path), "w")
-        finally:
-            for child in reversed(owned):
-                cov.release_handle(child)
+        target = next(
+            row for row in backend.items(metrics=["line"])
+            if "u_core0" in row["scope"]
+            and row["type"] in SCORE_TYPES_BY_METRIC["line"]
+            and row["covered"] > 0
+        )
+        changed = backend.set_exclusion(target["coverage_ref"], True)
+        assert changed["status"] == "changed", changed
+        el_path = tmp_path / "test.el"
+        backend.save_exclusions(str(el_path))
     finally:
-        db.close()
-        npisys.end()
+        backend.close()
 
     after = core0_line_metric(run_urg(tmp_path / "with-el", el_path))
     assert after[2] > baseline[2], "EL should increase the excluded line count"
@@ -303,33 +337,59 @@ def test_export_code_to_dir(xverif_fixture, tmp_path, monkeypatch):
     finally:
         sess.close()
 
-def test_backends_reuse_single_process_npi_init(xverif_fixture):
-    """Two live backends must not call npisys.init twice in one process.
 
-    NPI initializes once per process; a second init is ignored by the runtime
-    and previously surfaced as NPI_INIT_FAILED when another backend was still
-    open, or when npisys.end had not been reached first.
-    """
-    resources = xverif_fixture("xcov.comprehensive")
-    vdb = str(resources / "comprehensive.vdb")
+def test_unload_exclusions_restores_cached_urg_summary(xverif_fixture, tmp_path):
+    from xcov.actions import Dispatcher
+    from xcov.coverage_contract import is_score_bearing_row
+    from xcov.session import SessionManager
 
+    vdb = xverif_fixture('xcov.comprehensive') / 'comprehensive.vdb'
+    manager = SessionManager()
+    session = manager.open(str(vdb), name='unload-cache', cache_dir=str(tmp_path))
+    dispatcher = Dispatcher(manager)
+
+    def query(action, args):
+        response = dispatcher.dispatch({
+            'api_version': 'xcov.v1', 'action': action,
+            'target': {'session_id': session.session_id}, 'args': args,
+        })
+        assert response['ok'], response
+        return response
+
+    summary_args = {'scope': 'top', 'metrics': ['line'], 'group_by': 'metric'}
+    try:
+        baseline = query('code_coverage.summary', summary_args)['data']['items']
+        target = next(row for row in session.backend.items(metrics=['line'])
+                      if is_score_bearing_row(row) and row['covered'] == 0
+                      and row['coverable'] > 0
+                      and not any('excluded' in status for status in row.get('status', [])))
+        result = query('exclude.add', {'coverage_refs': [{
+            'coverage_ref': target['coverage_ref'], 'reason': 'temporary cache lifecycle test',
+        }]})
+        assert result['data']['items'][0]['status'] == 'changed'
+        excluded = query('code_coverage.summary', summary_args)['data']['items']
+        assert excluded != baseline
+        query('exclude.unload_all', {'confirm': True})
+        restored = query('code_coverage.summary', summary_args)['data']['items']
+        assert restored == baseline
+    finally:
+        session.close(confirm_discard_reasons=True)
+
+
+def test_simultaneous_backends_own_distinct_processes(xverif_fixture):
+    """Closing one VDB must leave the other worker usable."""
+    from contextlib import closing
     from xcov.backend import NpiCoverageBackend
 
-    first = NpiCoverageBackend(vdb=vdb)
-    second = NpiCoverageBackend(vdb=vdb)
-    try:
-        assert first.db is not None
-        assert second.db is not None
-    finally:
-        first.close()
-        second.close()
+    vdb = str(xverif_fixture("xcov.comprehensive") / "comprehensive.vdb")
+    with closing(NpiCoverageBackend(vdb)) as first:
+        with closing(NpiCoverageBackend(vdb)) as second:
+            assert first.cov.process.pid != second.cov.process.pid
+            first.close()
+            assert first.cov.process.poll() == 0
+            assert second.items(metrics=["line"])
+    assert second.cov.process.poll() == 0
 
-    # After the last close, a fresh backend must be able to initialize NPI again.
-    third = NpiCoverageBackend(vdb=vdb)
-    try:
-        assert third.db is not None
-    finally:
-        third.close()
 
 def test_backend_publishes_tests_top_scopes_and_xml_expansion(xverif_fixture):
     resources = xverif_fixture("xcov.comprehensive")
@@ -469,7 +529,10 @@ def test_npi_resolve_gap_payload_prunes_covergroups_and_scopes(xverif_fixture):
                 "name": func_gap["name"],
             }],
         }
+        owned = backend.cov.call("diagnostics")["handles"]
         backend.resolve_gap_payload(func_payload)
+        assert backend.cov.call("diagnostics")["handles"] == owned
+        assert func_payload["gaps"][0]["_resolved_bin"] == func_gap["bin"]
         assert len(observed) == 1
         assert observed[0][0] == "functional"
         assert observed[0][1] == func_gap["scope"]
@@ -486,6 +549,7 @@ def test_npi_resolve_gap_payload_prunes_covergroups_and_scopes(xverif_fixture):
             }],
         }
         backend.resolve_gap_payload(assert_payload)
+        assert backend.cov.call("diagnostics")["handles"] == owned
         assert len(observed) == 2
         assert observed[1][0] == "assert"
         assert observed[1][3] == {assert_gap["scope"]}
@@ -547,3 +611,31 @@ def test_npi_cross_auto_bins_have_unique_identities_and_single_target_exclusion(
     finally:
         backend.close()
 
+
+def test_urg_missing_worker_keeps_diagnostics_and_closes(xverif_fixture, tmp_path, monkeypatch):
+    """A failed lazy native open must not destroy a read-only URG session."""
+    from xcov.actions import Dispatcher
+    from xcov.native import WORKER_ENV
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv(WORKER_ENV, str(tmp_path / "missing-worker"))
+    db = xverif_fixture("xcov.comprehensive") / "comprehensive.vdb"
+    dispatcher = Dispatcher()
+    opened = dispatcher.dispatch({
+        "api_version": "xcov.v1", "action": "session.open",
+        "target": {"vdb": str(db)}, "args": {"name": "open_without_worker"},
+    })
+    assert opened["ok"], opened
+    target = {"session_id": "open_without_worker"}
+    try:
+        result = dispatcher.dispatch({
+            "api_version": "xcov.v1", "action": "exclude.add", "target": target,
+            "args": {"coverage_refs": [{"coverage_ref": "xcovref.v1:" + "0" * 64,
+                                       "reason": "worker startup check"}]},
+        })
+        assert result["error"]["code"] == "NPI_WORKER_MISSING", result
+        assert result["error"]["detail.transaction_committed"] is False
+    finally:
+        closed = dispatcher.dispatch({"api_version": "xcov.v1", "action": "session.close",
+                                      "target": target})
+        assert closed["ok"], closed
