@@ -4,7 +4,9 @@ TOP ?= ..
 
 include $(TOP)/mk/common_flags.mk
 
+ifneq ($(MAKECMDGOALS),clean)
 include $(TOP)/mk/npi.mk
+endif
 
 NPI_CXXFLAGS ?=
 NPI_LDFLAGS ?=
@@ -453,6 +455,7 @@ $(eval $(call CPP_UNIT_BINARY,test_streaming_table_exporter,$(BUILD)/src/wavefor
 cpp-unit-binaries: $(CPP_UNIT_BINARIES)
 
 clean:
-	rm -rf $(BUILD) $(LIBEXEC) $(EXE)
+	rm -rf "$(BUILD)"
+	rm -f "$(LIBEXEC)/xdebug-engine" "$(EXE)"
 
 -include $(DEPS)

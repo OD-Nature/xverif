@@ -71,7 +71,8 @@ public:
     bool read_row(npiFsdbTime anchor, const std::vector<ReaderEntry>& entries,
                   ReadMode mode, ReaderRow& out, std::string& error);
 
-    // Single-shot initial values for range scanners.  Uses the NPI vector read
+    // Virtual FSDBs use the open handles directly so that relative segments
+    // remain bound to the VF. Ordinary files use the NPI vector read
     // so it stays reliable even after another VCT walked the same signal to the
     // end of the file (goto_time(0) can then fail).  Cells carry raw values and
     // a radix; status is Ok when the vector read succeeded.

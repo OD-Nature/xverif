@@ -8,7 +8,8 @@
 namespace xdebug {
 
 std::string runtime_work_dir(const std::string& component) {
-    return xdebug_core::state_root() + "/work/" + component;
+    const std::string work_root = xdebug_core::state_root() + "/work";
+    return work_root + "/" + component;
 }
 
 bool ensure_runtime_work_dir(const std::string& path) {

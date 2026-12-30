@@ -119,7 +119,7 @@ bool is_signal_like_rhs_type(int type) {
            type == npiReg || type == npiRegBit ||
            type == npiBitVar || type == npiPartSelect ||
            type == npiBitSelect || type == npiVarSelect ||
-           type == npiNetSelect || type == 608 || type == 697;
+           type == npiNetSelect || is_ref_obj_type(type) || is_modport_port_type(type);
 }
 
 std::string direct_rhs_signal_name(const drvLoadStmt_s& statement) {
@@ -269,6 +269,12 @@ ChainResult build_chain(npiFsdbFileHandle fsdb,
             result.evidence_source = resolved.evidence_source;
             result.static_candidate_count = resolved.static_candidate_count;
             result.active_check_count = resolved.active_check_count;
+        }
+        if (resolved.modport_limit_reached) {
+            result.truncated = true;
+            result.termination = "limit";
+            result.termination_detail = "max_modport_boundaries";
+            break;
         }
         std::string active_time = active.activeTime.empty() ? cur_time : active.activeTime;
         bool temporal = (active_time != cur_time);

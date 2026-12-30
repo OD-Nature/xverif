@@ -1465,8 +1465,10 @@ def test_cpp_export_fresh_session_navigation_branch_fsm_toggle_and_xout(
         assert unk_err["error"]["received"] == "no.such.action"
         assert unk_err["error"]["expected"]
         assert unk_err["error"]["correct_example"] == {
-            "api_version": "xcov.v1", "action": "actions",
+            "api_version": "xcov.v1", "action": "actions", "request_id": "req-example",
         }
+        from xcov.schemas import validate_stdio_request
+        validate_stdio_request(unk_err["error"]["correct_example"])
 
         snf_err = loop.call("scope.summary", {"scope": "top.no_such_scope"})
         assert not snf_err["ok"]

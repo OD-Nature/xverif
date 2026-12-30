@@ -155,7 +155,7 @@ def stdio_loop(dispatcher: Dispatcher) -> int:
                 }, separators=(",", ":")) + "\n")
                 log_transport_event(sid, "stdio.quit", True, {"request_id": rid})
                 return 0
-            rsp = dispatcher.dispatch(req)
+            rsp = dispatcher.dispatch(req, stdio=True)
         except XcovError as exc:
             raw_request_id = req.get("request_id")
             rid = (
@@ -175,6 +175,10 @@ def stdio_loop(dispatcher: Dispatcher) -> int:
             validate_response(rsp.get("action", ""), rsp)
             log_transport_event("adhoc", "parse_failed", False, {"error": rsp.get("error")})
         ok = bool(rsp.get("ok"))
+        if not ok:
+            example = rsp.get("error", {}).get("correct_example")
+            if isinstance(example, dict) and example.get("api_version") == "xcov.v1":
+                example.setdefault("request_id", "req-example")
         wants_xout = payload_format != "json"
         wants_json = (not ok) or payload_format != "xout"
         envelope: Json = {

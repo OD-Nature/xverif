@@ -9,9 +9,11 @@ namespace xcov {
 
 class Dispatcher {
 public:
+    explicit Dispatcher(bool stdio_loop = false) : stdio_loop_(stdio_loop) {}
     nlohmann::json dispatch(const nlohmann::json& req);
 
 private:
+    const bool stdio_loop_;
     nlohmann::json handle(const ActionContract& contract,
                           const nlohmann::json& req);
     nlohmann::json action_actions(const nlohmann::json& req);

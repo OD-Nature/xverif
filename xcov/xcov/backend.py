@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 import hashlib
-import inspect
 import json
 import secrets
-import subprocess
 import sys
-import tempfile
-import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional
 
@@ -26,7 +23,8 @@ from .coverage_contract import (
     coverage_ref_for_row,
     is_score_bearing_row,
 )
-from .eda import import_pynpi, resolve_verdi_home
+from ._exclusion_snapshot import write_exclusion_snapshot
+from .native import NativeCoverage, NativeHandle, native_operation, open_native
 from .errors import XcovError
 from .logging import log_lifecycle_event
 from .urg_summary import UrgSummaryIndex
@@ -34,12 +32,6 @@ from .urg_cache import load_cached_urg_summary
 from .urg_runner import UrgRunner
 
 Json = Dict[str, Any]
-
-# NPI initializes once per process.  Backends that coexist (or are opened
-# without an explicit close) must reuse that initialization instead of calling
-# npisys.init again, which the runtime ignores and reports as a non-1 result.
-_NPI_INIT_LOCK = threading.RLock()
-_NPI_INIT_COUNT = 0
 
 METRICS = list(CONTRACT_METRICS)
 METRIC_METHODS = {
@@ -54,15 +46,40 @@ METRIC_METHODS = {
 }
 
 
-def _toggle_gap_object(value: str) -> tuple[str, Optional[set[int]]]:
-    match = __import__("re").match(r"^(.*)\[(\d+)(?::(\d+))?\]$", value)
-    if not match:
-        return value, None
-    base = match.group(1)
-    left = int(match.group(2))
-    right = int(match.group(3)) if match.group(3) is not None else left
-    low, high = sorted((left, right))
-    return base, set(range(low, high + 1))
+def _toggle_gap_records(gap: Json, records: List[Json]) -> List[Json]:
+    """Resolve every requested (bit, edge) exactly once, without expanding a range."""
+    from .code_export import _toggle_shape, _toggle_width
+
+    base, dims = _toggle_shape(gap["object"])
+    edges = {edge.replace("->", " -> ") for edge in gap["missing_edges"]}
+    matched: Dict[tuple, Json] = {}
+    for record in records:
+        if record["name"] not in edges:
+            continue
+        # Prefer the leaf bit name. A scalar signal may omit its [0] suffix.
+        signal = next((n["name"] for n in reversed(record["ancestors"])
+                       if n["type"] in {"npiCovSignal", "npiCovSignalBit"}), "")
+        if signal != base and not signal.startswith(base + "["):
+            continue
+        label, bits = _toggle_shape(signal)
+        if label != base or any(bit.stop - bit.start != 1 for bit in bits):
+            continue
+        indices = tuple(bit.start for bit in bits)
+        if not indices and len(dims) == 1 and dims[0] == range(1):
+            indices = (0,)
+        elif not dims and indices == (0,):
+            indices = ()
+        if len(indices) != len(dims) or any(i not in dim for i, dim in zip(indices, dims)):
+            continue
+        key = (indices, record["name"])
+        if key in matched:
+            raise XcovError("EXPORT_GAP_RESOLVE_AMBIGUOUS", "toggle edge has multiple NPI targets",
+                            gap_id=gap["gap_id"])
+        matched[key] = record
+    if not matched or len(matched) != _toggle_width(gap["object"]) * len(edges):
+        raise XcovError("EXPORT_GAP_RESOLVE_MISSING", "toggle gap has incomplete NPI edge targets",
+                        gap_id=gap["gap_id"])
+    return list(matched.values())
 
 
 def _coverage_ref_from_path(
@@ -93,13 +110,17 @@ def _locator_key(locator: Json) -> str:
 def _semantic_gap_key(metric: str, row: Json) -> tuple[Any, ...]:
     if metric == "assert":
         full_name = str(row.get("full_name") or "")
-        full_name = __import__("re").sub(r"\.assert\.\d+\.", ".", full_name)
+        full_name = re.sub(r"\.assert\.\d+\.", ".", full_name)
         return (
             str(row.get("kind") or row.get("type") or ""),
             full_name,
         )
     bin_name = str(row.get("bin") or row.get("name") or "")
     bin_name = bin_name.replace("] [", "|")
+    # URG's expanded auto bins omit the outer brackets used by some NPI
+    # class covergroups. Normalize only this known spelling, not user bins.
+    if not row.get("cross") and re.fullmatch(r"\[auto\[[^\]]+\]\]", bin_name):
+        bin_name = bin_name[1:-1]
     return (
         str(row.get("scope") or ""),
         str(row.get("covergroup") or ""),
@@ -189,7 +210,7 @@ def _contract(
 NPI_METHOD_CONTRACTS: Dict[str, NpiMethodContract] = {
     "npisys.init": _contract("init", "argv"),
     "npisys.end": _contract("end"),
-    "cov.open": _contract("open", "vdb", "config_opt"),
+    "cov.open": _contract("open", "vdb", "policy"),
     "cov.merge_test": _contract("merge_test", "left_test", "right_test"),
     "cov.release_handle": _contract("release_handle", "handle"),
     "database.close": _contract("close"),
@@ -241,33 +262,6 @@ NPI_METHOD_CONTRACTS: Dict[str, NpiMethodContract] = {
 }
 
 
-def _cov_open_contract(open_fn: Callable[..., Any]) -> NpiMethodContract:
-    try:
-        signature = inspect.signature(open_fn)
-    except (TypeError, ValueError) as exc:
-        raise XcovError(
-            "NPI_CONTRACT_VIOLATION",
-            "cannot inspect pynpi.cov.open signature",
-            operation="cov.open",
-            cause_type=type(exc).__name__,
-            cause_message=str(exc),
-        ) from exc
-    parameters = list(signature.parameters.values())
-    positional = [
-        item for item in parameters
-        if item.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    has_varargs = any(item.kind == inspect.Parameter.VAR_POSITIONAL for item in parameters)
-    required = [item for item in positional if item.default is inspect.Parameter.empty]
-    if has_varargs or len(required) != 1 or len(positional) not in (1, 2):
-        raise XcovError(
-            "NPI_CONTRACT_VIOLATION",
-            "unsupported pynpi.cov.open signature",
-            operation="cov.open",
-            actual_signature=str(signature),
-            supported_signatures=["open(vdb)", "open(vdb, config_opt=0)"],
-        )
-    return _contract("open", "vdb", *(() if len(positional) == 1 else ("config_opt",)))
 for _metric_method in METRIC_METHODS.values():
     NPI_METHOD_CONTRACTS[f"instance.{_metric_method}"] = _contract(
         _metric_method
@@ -290,7 +284,7 @@ for _status_method in (
 
 
 class NpiApiBinding:
-    """Single-signature Python NPI invocation boundary.
+    """Single-signature NPI invocation boundary.
 
     Each operation resolves one declared method and calls it exactly once.
     Missing methods, signature mismatches, call failures, and invalid traversal
@@ -395,7 +389,7 @@ class NpiApiBinding:
                     )
                 return list(value)
             return value
-        except NpiContractViolation:
+        except XcovError:
             raise
         except Exception as exc:
             raise self._violation(
@@ -538,6 +532,10 @@ class CoverageBackend:
     def unload_exclusions(self, test: str = "merged") -> None:
         raise NotImplementedError
 
+    def gap_transaction(self, requested: List[Json]):
+        """Keep requested native targets stable across all setters in a batch."""
+        return nullcontext()
+
     def resolve_gap_payload(self, payload: Json, test: str = "merged") -> Json:
         """Resolve an URG semantic gap payload into transient exclusion targets."""
         raise NotImplementedError
@@ -572,6 +570,8 @@ def _canonical_scope_metric(scope: str, metric: Any, values: Any) -> Json:
         )
     required = {"covered", "coverable", "missing", "pct"}
     allowed = {*required, "excluded"}
+    if metric == "functional":
+        allowed.add("analysis_complete")
     unknown = set(values) - allowed
     if unknown:
         raise XcovError(
@@ -597,6 +597,31 @@ def _canonical_scope_metric(scope: str, metric: Any, values: Any) -> Json:
     coverable = values["coverable"]
     missing = values["missing"]
     pct = values["pct"]
+    extra = {}
+    if "excluded" in values:
+        excluded = values["excluded"]
+        if isinstance(excluded, bool) or not isinstance(excluded, int) or excluded < 0:
+            raise XcovError(
+                "BACKEND_CONTRACT_VIOLATION",
+                "scope metric excluded count must be a non-negative integer",
+                operation=operation, field="excluded", scope=scope, metric=metric,
+            )
+        extra["excluded"] = excluded
+    if "analysis_complete" in values:
+        complete = values["analysis_complete"]
+        if not isinstance(complete, bool):
+            raise XcovError(
+                "BACKEND_CONTRACT_VIOLATION", "analysis_complete must be boolean",
+                operation=operation, field="analysis_complete", scope=scope, metric=metric,
+            )
+        extra["analysis_complete"] = complete
+        if not complete:
+            if any(values[key] is not None for key in required):
+                raise XcovError(
+                    "BACKEND_CONTRACT_VIOLATION", "unverified functional counts and score must be null",
+                    operation=operation, field="metric_values", scope=scope, metric=metric,
+                )
+            return {**{key: None for key in required}, **extra}
     for field_name, value in (
         ("covered", covered),
         ("coverable", coverable),
@@ -643,11 +668,7 @@ def _canonical_scope_metric(scope: str, metric: Any, values: Any) -> Json:
             )
         canonical_pct = float(pct)
     expected = round(100.0 * covered / coverable, 4) if coverable else None
-    if (
-        metric != "functional"
-        and expected is not None
-        and abs(float(canonical_pct) - expected) > 0.01
-    ):
+    if expected is not None and abs(float(canonical_pct) - expected) > 0.01:
         raise XcovError(
             "BACKEND_CONTRACT_VIOLATION",
             "scope metric pct disagrees with covered/coverable",
@@ -662,19 +683,7 @@ def _canonical_scope_metric(scope: str, metric: Any, values: Any) -> Json:
         "missing": missing,
         "pct": canonical_pct,
     }
-    if "excluded" in values:
-        excluded = values["excluded"]
-        if isinstance(excluded, bool) or not isinstance(excluded, int) or excluded < 0:
-            raise XcovError(
-                "BACKEND_CONTRACT_VIOLATION",
-                "scope metric excluded count must be a non-negative integer",
-                operation=operation,
-                field="excluded",
-                scope=scope,
-                metric=metric,
-            )
-        out["excluded"] = excluded
-    return out
+    return {**out, **extra}
 
 
 class CanonicalCoverageBackend(CoverageBackend):
@@ -827,6 +836,9 @@ class CanonicalCoverageBackend(CoverageBackend):
 
     def unload_exclusions(self, test: str = "merged") -> None:
         self._delegate.unload_exclusions(test=test)
+
+    def gap_transaction(self, requested: List[Json]):
+        return self._delegate.gap_transaction(requested)
 
     def resolve_gap_payload(self, payload: Json, test: str = "merged") -> Json:
         return self._delegate.resolve_gap_payload(payload, test=test)
@@ -1089,7 +1101,7 @@ def _normalize_transition(value: str) -> str:
 
 @dataclass
 class NpiCoverageBackend(CoverageBackend):
-    worker_kind = "npi_python"
+    worker_kind = "npi_native"
 
     vdb: str
     exclusion_policy: str = "default"
@@ -1101,8 +1113,9 @@ class NpiCoverageBackend(CoverageBackend):
     merged_test: Any = None
     test_map: Dict[str, Any] = field(default_factory=dict)
     coverage_identities: Dict[str, Json] = field(default_factory=dict)
-    locator_handles: Dict[str, Any] = field(default_factory=dict, init=False)
     _pinned_handle_ids: set[int] = field(default_factory=set, init=False)
+    _gap_handles: Dict[str, Any] = field(default_factory=dict, init=False)
+    _retain_gap: Optional[Callable[[Any, Json], None]] = field(default=None, init=False)
     coverage_ref_namespace: str = field(
         default_factory=lambda: secrets.token_hex(16)
     )
@@ -1114,51 +1127,30 @@ class NpiCoverageBackend(CoverageBackend):
     _urg_groups: List[Json] = field(default_factory=list, init=False)
     _urg_asserts: List[Json] = field(default_factory=list, init=False)
     _urg_index: UrgSummaryIndex | None = field(default=None, init=False)
-    _npi_ref_held: bool = field(default=False, init=False)
     _has_loaded_exclusions: bool = field(default=False, init=False)
+    _pending_writer: NpiCoverageBackend | None = field(default=None, init=False, repr=False)
     _merged_assert_counts_ready: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        global _NPI_INIT_COUNT
         log_lifecycle_event("adhoc", "npi.init.begin", True, {"vdb": self.vdb})
         try:
-            with _NPI_INIT_LOCK:
-                self.cov, self.npisys = import_pynpi()
-                self.api = NpiApiBinding(self.cov, self.npisys)
-                cov_open_contract = _cov_open_contract(self.cov.open)
-                self.api._contracts["cov.open"] = cov_open_contract
-                if _NPI_INIT_COUNT == 0:
-                    with _redirect_stdout_to_stderr():
-                        init_ok = self.api.module_call("npisys.init", sys.argv)
-                    if init_ok != 1:
-                        log_lifecycle_event("adhoc", "npi.init.failed", False,
-                                            {"vdb": self.vdb, "init_ok": init_ok})
-                        raise XcovError("NPI_INIT_FAILED", "npisys.init failed")
-                _NPI_INIT_COUNT += 1
-                self._npi_ref_held = True
+            self.cov, self.npisys = open_native()
         except XcovError as exc:
             log_lifecycle_event("adhoc", "npi.init.failed", False,
                                 {"vdb": self.vdb, "error": str(exc)})
             raise
-        log_lifecycle_event("adhoc", "npi.init.ok", True, {"vdb": self.vdb})
+        # Native stdout already goes to stderr at process creation. Do not
+        # redirect this Python process while other sessions may be active.
         try:
+            self.api = NpiApiBinding(self.cov, self.npisys)
+            init_ok = self.api.module_call("npisys.init", sys.argv)
+            if init_ok != 1:
+                log_lifecycle_event("adhoc", "npi.init.failed", False,
+                                    {"vdb": self.vdb, "init_ok": init_ok})
+                raise XcovError("NPI_INIT_FAILED", "npisys.init failed")
+            log_lifecycle_event("adhoc", "npi.init.ok", True, {"vdb": self.vdb})
             log_lifecycle_event("adhoc", "vdb.open.begin", True, {"vdb": self.vdb})
-            with _redirect_stdout_to_stderr():
-                config_opt = (
-                    int(self.cov.ConfigOpt.ExclusionInStrictMode)
-                    if self.exclusion_policy == "strict"
-                    else 0
-                )
-            if len(cov_open_contract.positional_args) == 1:
-                if config_opt:
-                    raise XcovError(
-                        "NPI_COV_OPEN_STRICT_UNSUPPORTED",
-                        "installed pynpi.cov.open does not accept config_opt; strict exclusion is unavailable",
-                        actual_signature="open(vdb)",
-                    )
-                self.db = self.api.module_call("cov.open", self.vdb)
-            else:
-                self.db = self.api.module_call("cov.open", self.vdb, config_opt)
+            self.db = self.api.module_call("cov.open", self.vdb, self.exclusion_policy)
             if not self.db:
                 log_lifecycle_event("adhoc", "vdb.open.failed", False, {"vdb": self.vdb})
                 raise XcovError(
@@ -1201,43 +1193,62 @@ class NpiCoverageBackend(CoverageBackend):
                         expected="non-empty merged test handle",
                         predicate=bool,
                     )
-        except Exception:
+        except BaseException:
             try:
-                if self.db:
-                    with _redirect_stdout_to_stderr():
-                        self.api.call("database.close", self.db)
-            finally:
-                self._release_npi()
+                if self.api is None:
+                    self.cov.shutdown(force=True)
+                else:
+                    self.close()
+            except Exception as cleanup_error:
+                # Preserve the original failed RPC, not a secondary close on
+                # the already-dead native worker.
+                log_lifecycle_event("adhoc", "npi.cleanup.failed", False,
+                                    {"vdb": self.vdb, "error": str(cleanup_error)})
             raise
 
-    def _release_npi(self) -> None:
-        global _NPI_INIT_COUNT
-        if not self._npi_ref_held:
-            return
-        with _NPI_INIT_LOCK:
-            if _NPI_INIT_COUNT > 0:
-                _NPI_INIT_COUNT -= 1
-            if _NPI_INIT_COUNT == 0 and self.npisys is not None:
-                log_lifecycle_event("adhoc", "npi.end.begin", True, {"vdb": self.vdb})
-                with _redirect_stdout_to_stderr():
-                    self._api().module_call("npisys.end")
-                log_lifecycle_event("adhoc", "npi.end.ok", True, {"vdb": self.vdb})
-            self.npisys = None
-            self._npi_ref_held = False
+    def _close_snapshot_writer(self) -> None:
+        if self._pending_writer is not None:
+            self._pending_writer.close()
+            self._pending_writer = None
+
+    @contextmanager
+    def _snapshot_writer(self):
+        # Keep ownership until close succeeds, even if the vendor process
+        # fails to exit. Never start a second writer while the first is live.
+        self._close_snapshot_writer()
+        self._pending_writer = NpiCoverageBackend(
+            self.vdb, exclusion_policy=self.exclusion_policy,
+        )
+        try:
+            yield self._pending_writer
+        finally:
+            self._close_snapshot_writer()
 
     def close(self) -> None:
+        self._close_snapshot_writer()
         try:
-            for handle in self.locator_handles.values():
-                self._api().module_call("cov.release_handle", handle)
-            self.locator_handles.clear()
-            self._pinned_handle_ids.clear()
             if self.db:
                 log_lifecycle_event("adhoc", "vdb.close.begin", True, {"vdb": self.vdb})
-                with _redirect_stdout_to_stderr():
+                already_lost = isinstance(self.cov, NativeCoverage) and self.cov._ended
+                try:
                     self._api().call("database.close", self.db)
-                log_lifecycle_event("adhoc", "vdb.close.ok", True, {"vdb": self.vdb})
+                    log_lifecycle_event("adhoc", "vdb.close.ok", True, {"vdb": self.vdb})
+                except XcovError as exc:
+                    # A lost worker owns no reusable state. Explicit close must
+                    # still release the Python session and its working files.
+                    if exc.code != "NPI_WORKER_LOST" or not already_lost:
+                        raise
         finally:
-            self._release_npi()
+            if self.npisys:
+                log_lifecycle_event("adhoc", "npi.end.begin", True, {"vdb": self.vdb})
+                self._api().module_call("npisys.end")
+                log_lifecycle_event("adhoc", "npi.end.ok", True, {"vdb": self.vdb})
+            self.db = None
+            self.npisys = None
+            self._pinned_handle_ids.clear()
+            self.test_map.clear()
+            self.coverage_identities.clear()
+            self.merged_test = None
             self._urg_loaded = False
             self._urg_scopes.clear()
             self._urg_metrics.clear()
@@ -1323,6 +1334,7 @@ class NpiCoverageBackend(CoverageBackend):
         self._ensure_urg()
         return list(self._urg_asserts)
 
+    @native_operation
     def items(self, metrics: Optional[List[str]] = None,
               scope: Optional[str] = None, test: str = "merged",
               functional_only: bool = False) -> List[Json]:
@@ -1410,6 +1422,7 @@ class NpiCoverageBackend(CoverageBackend):
                 self.release_if_handle(ancestor)
         return None
 
+    @native_operation
     def exact_scope_items(self, metrics: List[str], scope: str, test: str = "merged") -> List[Json]:
         test_hdl = self._test_handle(test)
         instance = self._lookup_instance_handle(scope)
@@ -1425,6 +1438,7 @@ class NpiCoverageBackend(CoverageBackend):
         self._publish_item_identities(rows)
         return rows
 
+    @native_operation
     def functional_items_filtered(self, covergroups: set[str], test: str = "merged") -> List[Json]:
         rows: List[Json] = []
         self._walk_functional_items(
@@ -1440,6 +1454,41 @@ class NpiCoverageBackend(CoverageBackend):
                 self.coverage_identities[ref] = coverage_identity_for_row(row)
             row.pop("_exclude_targets", None)
 
+    @contextmanager
+    def gap_transaction(self, requested: List[Json]):
+        # An exclusion can reorder sibling cross bins. Resolve native handles
+        # before the first mutation, retaining only this batch's target bins.
+        wanted = {
+            _semantic_gap_key(item["metric"], item["gap"])
+            for item in requested if item["metric"] in {"functional", "assert"}
+        }
+        points = {key[:-1] for key in wanted if len(key) == 5 and key[2] and not key[3]}
+
+        def retain(handle: Any, row: Json) -> None:
+            key = _semantic_gap_key(row["metric"], row)
+            if key not in wanted and not (
+                key[:-1] in points and re.fullmatch(r"\[auto\[\d+\]\s*-\s*auto\[\d+\]\]", key[-1])
+            ):
+                return
+            locator = _locator_key(row["_exclude_targets"][0])
+            if locator not in self._gap_handles:
+                self._gap_handles[locator] = handle
+                self._pinned_handle_ids.add(id(handle))
+
+        if self._retain_gap is not None:
+            raise RuntimeError("nested exclusion gap transaction")
+        self._retain_gap = retain
+        try:
+            yield
+        finally:
+            self._retain_gap = None
+            handles, self._gap_handles = self._gap_handles, {}
+            self._pinned_handle_ids.difference_update(map(id, handles.values()))
+            if self.db is not None:
+                for handle in handles.values():
+                    self.release_if_handle(handle)
+
+    @native_operation
     def gap_items(self, metric: str, scope: Optional[str] = None,
                   test: str = "merged",
                   covergroups: Optional[set[str]] = None,
@@ -1449,12 +1498,6 @@ class NpiCoverageBackend(CoverageBackend):
                             metric=metric)
         test_hdl = self._test_handle(test)
         rows: List[Json] = []
-
-        def pin(handle: Any, row: Json) -> None:
-            key = _locator_key(row["_exclude_targets"][0])
-            if key not in self.locator_handles:
-                self.locator_handles[key] = handle
-                self._pinned_handle_ids.add(id(handle))
 
         def resolve_owning_instance(target_scope: str) -> Any:
             node = target_scope
@@ -1469,7 +1512,7 @@ class NpiCoverageBackend(CoverageBackend):
 
         if metric == "functional":
             self._walk_functional_items(
-                test_hdl, scope, rows, pin, group_filter=covergroups,
+                test_hdl, scope, rows, self._retain_gap, group_filter=covergroups,
             )
         elif scopes:
             visited_scopes: set[str] = set()
@@ -1484,7 +1527,7 @@ class NpiCoverageBackend(CoverageBackend):
                         continue
                     visited_scopes.add(inst_full)
                     self._walk_items(
-                        inst, test_hdl, [metric], None, rows, pin,
+                        inst, test_hdl, [metric], None, rows, self._retain_gap,
                         recurse_instances=False,
                     )
                 finally:
@@ -1494,7 +1537,7 @@ class NpiCoverageBackend(CoverageBackend):
             if inst:
                 try:
                     self._walk_items(
-                        inst, test_hdl, [metric], scope, rows, pin,
+                        inst, test_hdl, [metric], scope, rows, self._retain_gap,
                         recurse_instances=True,
                     )
                 finally:
@@ -1505,7 +1548,7 @@ class NpiCoverageBackend(CoverageBackend):
             try:
                 for index, inst in enumerate(instances):
                     try:
-                        self._walk_items(inst, test_hdl, [metric], scope, rows, pin)
+                        self._walk_items(inst, test_hdl, [metric], scope, rows, self._retain_gap)
                     finally:
                         self.release_if_handle(inst)
                         released = index + 1
@@ -1518,6 +1561,7 @@ class NpiCoverageBackend(CoverageBackend):
         """NPI 详细遍历（有 evidence）。"""
         return self.items(metrics=wanted_metrics)
 
+    @native_operation
     def load_exclusions(self, paths: List[str], test: str = "merged") -> List[Json]:
         test_hdl = self._merged_only(test)
         results: List[Json] = []
@@ -1530,13 +1574,14 @@ class NpiCoverageBackend(CoverageBackend):
             if value != 1:
                 raise XcovError(
                     "EXCLUSION_LOAD_FAILED",
-                    "pynpi load_exclude_file returned failure",
+                    "NPI load_exclude_file returned failure",
                     path=path,
                 )
             self._has_loaded_exclusions = True
             results.append({"path": path, "status": "loaded"})
         return results
 
+    @native_operation
     def attach_gap_locators(self, payload: Json, test: str = "merged") -> Json:
         """Attach direct, scope-local NPI paths to URG gap IDs."""
         metric = payload["metric"]
@@ -1650,21 +1695,7 @@ class NpiCoverageBackend(CoverageBackend):
             self._assign_ordered_gap_locators(metric, scope, units, leaves, locator)
         elif metric == "toggle":
             for gap in payload["gaps"]:
-                base, indices = _toggle_gap_object(gap["object"])
-                wanted_edges = {edge.replace("->", " -> ") for edge in gap["missing_edges"]}
-                matched = []
-                for record in records:
-                    names = [item["name"] for item in record["ancestors"]]
-                    signal_match = base in names
-                    bit_names = {name for name in names if name.startswith(base + "[")}
-                    bit_match = indices is None or any(
-                        int(name.rsplit("[", 1)[1][:-1]) in indices for name in bit_names
-                    ) or (indices == {0} and base in names and not bit_names)
-                    if signal_match and bit_match and record["name"] in wanted_edges:
-                        matched.append(locator(record))
-                if not matched:
-                    raise XcovError("EXPORT_GAP_RESOLVE_MISSING", "toggle gap has no direct NPI target", gap_id=gap["gap_id"])
-                gap["_exclude_targets"] = matched
+                gap["_exclude_targets"] = [locator(r) for r in _toggle_gap_records(gap, records)]
         else:
             for group in payload["fsm_groups"]:
                 fsm_name = group["fsm"]
@@ -1707,12 +1738,13 @@ class NpiCoverageBackend(CoverageBackend):
             if target not in targets:
                 targets.append(target)
 
+    @native_operation
     def set_exclusion_locator(self, locator: Json, excluded: bool = True,
                               test: str = "merged") -> Json:
         test_hdl = self._merged_only(test)
-        pinned = self.locator_handles.get(_locator_key(locator))
-        if pinned:
-            current = pinned
+        retained = self._gap_handles.get(_locator_key(locator))
+        if retained is not None:
+            current = retained
         elif locator.get("root") == "instance" and not locator.get("metric"):
             current = self._lookup_instance_handle(locator["scope"])
         elif locator.get("root") == "functional":
@@ -1727,13 +1759,12 @@ class NpiCoverageBackend(CoverageBackend):
                 self.release_if_handle(inst)
         if not current:
             return {"status": "failed", "reason": "metric_missing"}
-        if not pinned:
-            for index in locator["path"]:
+        try:
+            for index in (() if retained is not None else locator["path"]):
                 children = current.child_handles()
                 if not isinstance(index, int) or index < 0 or index >= len(children):
                     for child in children:
                         self.release_if_handle(child)
-                    self.release_if_handle(current)
                     return {"status": "failed", "reason": "path_missing"}
                 selected = children[index]
                 for child_index, child in enumerate(children):
@@ -1741,7 +1772,6 @@ class NpiCoverageBackend(CoverageBackend):
                         self.release_if_handle(child)
                 self.release_if_handle(current)
                 current = selected
-        try:
             if current.type() != locator["type"] or str(current.name() or "") != locator["name"]:
                 return {"status": "failed", "reason": "identity_mismatch"}
             before = bool(current.has_status_excluded_at_report_time(test_hdl))
@@ -1755,9 +1785,9 @@ class NpiCoverageBackend(CoverageBackend):
                 "after": after,
             }
         finally:
-            if not pinned:
-                self.release_if_handle(current)
+            self.release_if_handle(current)
 
+    @native_operation
     def resolve_container_records(self, records: List[Json], test: str = "merged") -> List[Json]:
         self._merged_only(test)
         functional_rows: List[Json] | None = None
@@ -1828,6 +1858,7 @@ class NpiCoverageBackend(CoverageBackend):
         assert self._urg_index is not None
         return list(self._urg_index.expand_xml_instances(root, recursive=recursive))
 
+    @native_operation
     def resolve_gap_payload(self, payload: Json, test: str = "merged") -> Json:
         """Resolve an URG-only artifact after the user requests exclusion.
 
@@ -1880,11 +1911,61 @@ class NpiCoverageBackend(CoverageBackend):
                 scopes=target_scopes,
             )
         available: Dict[tuple[Any, ...], List[Json]] = {}
+        auto_ranges: Dict[tuple[Any, ...], list] = {}
         for row in rows:
             key = _semantic_gap_key(metric, row)
             available.setdefault(key, []).append(row)
+            if metric == "functional" and row.get("coverpoint") and not row.get("cross"):
+                span = re.fullmatch(r"\[auto\[(\d+)\]\s*-\s*auto\[(\d+)\]\]", key[-1])
+                if span:
+                    auto_ranges.setdefault(key[:-1], []).append((int(span[1]), int(span[2]), row))
+        selected = payload.get("_selected_gap_reasons") or {}
+        selected_auto: Dict[tuple[Any, ...], dict] = {}
         for gap in payload.get("gaps") or []:
-            matches = available.get(_semantic_gap_key(metric, gap), [])
+            if gap.get("gap_id") in selected and metric == "functional":
+                key = _semantic_gap_key(metric, gap)
+                single = re.fullmatch(r"auto\[(\d+)\]", key[-1])
+                if single:
+                    selected_auto.setdefault(key[:-1], {}).setdefault(int(single[1]), set()).add(selected[gap["gap_id"]])
+        range_checks: Dict[int, Optional[str]] = {}
+        for gap in payload.get("gaps") or []:
+            gap.pop("_resolved_bin", None)
+            gap.pop("_exclude_error", None)
+            key = _semantic_gap_key(metric, gap)
+            matches = available.get(key, [])
+            if not matches and metric == "functional" and gap.get("coverpoint") and not gap.get("cross"):
+                single = re.fullmatch(r"auto\[(\d+)\]", key[-1])
+                spans = [
+                    (low, high, row) for low, high, row in auto_ranges.get(key[:-1], [])
+                    if single and low <= int(single[1]) <= high
+                ]
+                if len(spans) == 1:
+                    low, high, row = spans[0]
+                    range_key = id(row)
+                    if range_key not in range_checks:
+                        # URG expands these bins, but NPI can only exclude the
+                        # whole native range. Never change an unselected bin.
+                        selected_bins = selected_auto.get(key[:-1], {})
+                        reasons = set()
+                        complete = row.get("covered") == 0 and row.get("coverable") == high - low + 1
+                        if complete and high - low + 1 <= len(selected_bins):
+                            for index in range(low, high + 1):
+                                reasons.update(selected_bins.get(index, set()))
+                                complete = complete and index in selected_bins
+                        else:
+                            complete = False
+                        range_checks[range_key] = None if complete and len(reasons) == 1 else (
+                            f"NPI can only exclude the complete native auto-bin range {row['bin']}; "
+                            "select every bin in that range with the same reason"
+                        )
+                    error = range_checks[range_key]
+                    if error:
+                        gap["_exclude_targets"] = []
+                        gap["_exclude_error"] = error
+                        continue
+                    matches = [row]
+                elif len(spans) > 1:
+                    matches = [row for _, _, row in spans]
             if len(matches) != 1:
                 gap["_exclude_targets"] = []
                 gap["_exclude_error"] = (
@@ -1894,6 +1975,10 @@ class NpiCoverageBackend(CoverageBackend):
                 )
                 continue
             matched = matches[0]
+            if metric == "functional" and matched.get("bin"):
+                # CSV replay compares the native identity, while the report
+                # retains URG's expanded spelling of the same bin.
+                gap["_resolved_bin"] = matched["bin"]
             evidence = matched.get("evidence") or {}
             gap["_resolved_evidence"] = dict(evidence)
             gap["_exclude_targets"] = list(matched.get("_exclude_targets") or [])
@@ -1903,6 +1988,7 @@ class NpiCoverageBackend(CoverageBackend):
         }
         return payload
 
+    @native_operation
     def set_exclusion(
         self,
         coverage_ref: str,
@@ -2065,6 +2151,7 @@ class NpiCoverageBackend(CoverageBackend):
                 self._pinned_handle_ids.discard(id(hdl))
                 self.release_if_handle(hdl)
 
+    @native_operation
     def _walk_report_exclusions(self, *, replay: set[str] | None = None) -> set[str]:
         """Visit instances, metric roots and descendants in parent-first order."""
         test = self._merged_only("merged")
@@ -2122,48 +2209,20 @@ class NpiCoverageBackend(CoverageBackend):
             metric_tree(functional, {"root": "functional", "metric": "functional"})
         return excluded
 
+    @native_operation
     def save_exclusions(self, path: str, test: str = "merged") -> None:
         self._merged_only(test)
         if not self._has_loaded_exclusions:
             self._save_native_exclusions(path)
             return
 
-        # The vendor writer omits loaded exclusions. Opening another DB in
-        # this process also corrupts subsequent loads on the original handle.
-        # A fresh interpreter owns all replay mutations and native teardown.
-        request = {
-            "vdb": os.path.abspath(self.vdb),
-            "policy": self.exclusion_policy,
-            "locators": list(self._walk_report_exclusions()),
-        }
-        package_root = str(Path(__file__).resolve().parents[1])
-        python_path = os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))
-        # The writer runs from its staging directory. Bind the installation
-        # selected by the parent there even when the caller used a relative path.
-        worker_env = {**os.environ, "PYTHONPATH": python_path, "VERDI_HOME": resolve_verdi_home()}
-        worker_env.pop("XVERIF_XCOV_VERDI_HOME", None)
-        with tempfile.TemporaryDirectory(dir=Path(path).parent, prefix=".xcov-el-") as stage:
-            try:
-                result = subprocess.run(
-                    [sys.executable, "-m", "xcov._exclusion_snapshot"],
-                    input=json.dumps(request),
-                    cwd=stage, env=worker_env,
-                    text=True, errors="replace", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    timeout=300,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise XcovError(
-                    "EXCLUSION_EXPORT_FAILED",
-                    "report-time exclusion snapshot timed out",
-                    timeout_sec=300,
-                ) from exc
-            candidate = Path(stage) / "snapshot.el"
-            if result.returncode or not candidate.is_file() or candidate.is_symlink():
-                raise XcovError(
-                    "EXCLUSION_EXPORT_FAILED", "report-time exclusion snapshot failed",
-                    exit_code=result.returncode, diagnostic=result.stderr[-2048:],
-                )
-            os.replace(candidate, path)
+        # A loaded EL can be omitted by the vendor writer. Replay all active
+        # report-time flags in a fresh process without disturbing this session.
+        write_exclusion_snapshot(
+            path,
+            self._walk_report_exclusions(),
+            self._snapshot_writer,
+        )
 
     def _save_native_exclusions(self, path: str) -> None:
         value = self._api().call(
@@ -2175,10 +2234,11 @@ class NpiCoverageBackend(CoverageBackend):
         if value != 1:
             raise XcovError(
                 "EXCLUSION_EXPORT_FAILED",
-                'pynpi save_exclude_file(path, "w") returned failure',
+                'NPI save_exclude_file(path, "w") returned failure',
                 path=path,
             )
 
+    @native_operation
     def unload_exclusions(self, test: str = "merged") -> None:
         test_hdl = self._merged_only(test)
         value = self._api().call(
@@ -2188,7 +2248,7 @@ class NpiCoverageBackend(CoverageBackend):
         if value != 1:
             raise XcovError(
                 "EXCLUSION_UNLOAD_FAILED",
-                "pynpi unload_exclusion returned failure",
+                "NPI unload_exclusion returned failure",
             )
         self._has_loaded_exclusions = False
 
@@ -2211,9 +2271,12 @@ class NpiCoverageBackend(CoverageBackend):
         self,
         test_hdl: Any,
         callback: Callable[[Any, Json], None],
+        wanted_metrics: Optional[List[str]] = None,
     ) -> None:
         rows: List[Json] = []
-        instances = list(self._api().call("database.instance_handles", self.db))
+        wanted = METRICS if wanted_metrics is None else wanted_metrics
+        design_metrics = [metric for metric in wanted if metric != "functional"]
+        instances = list(self._api().call("database.instance_handles", self.db)) if design_metrics else []
         released = 0
         try:
             for index, inst in enumerate(instances):
@@ -2221,7 +2284,7 @@ class NpiCoverageBackend(CoverageBackend):
                     self._walk_items(
                         inst,
                         test_hdl,
-                        [metric for metric in METRICS if metric != "functional"],
+                        design_metrics,
                         None,
                         rows,
                         callback,
@@ -2232,7 +2295,8 @@ class NpiCoverageBackend(CoverageBackend):
         finally:
             for inst in instances[released:]:
                 self.release_if_handle(inst)
-        self._walk_functional_items(test_hdl, None, rows, callback)
+        if 'functional' in wanted:
+            self._walk_functional_items(test_hdl, None, rows, callback)
 
     def _walk_items(
         self,
@@ -2247,13 +2311,18 @@ class NpiCoverageBackend(CoverageBackend):
         api = self._api()
         inst_full = _required_string(api, "instance.full_name", inst)
         if scope is None or _scope_matches(str(inst_full), scope):
-            for metric in wanted:
-                method = METRIC_METHODS.get(metric)
-                if not method:
-                    raise RuntimeError(f"undeclared coverage metric: {metric}")
-                metric_hdl = api.call(f"instance.{method}", inst)
-                if metric_hdl:
-                    try:
+            methods = [METRIC_METHODS[metric] for metric in wanted]
+            metric_handles = []
+            try:
+                if isinstance(inst, NativeHandle):
+                    metric_handles = inst.worker.call('metric_handles', methods, obj=inst)
+                else:
+                    for method in methods:
+                        metric_handles.append(api.call(f"instance.{method}", inst))
+                if len(metric_handles) != len(wanted):
+                    raise XcovError('NPI_CONTRACT_VIOLATION', 'native metric batch has the wrong length')
+                for metric, metric_hdl in zip(wanted, metric_handles):
+                    if metric_hdl:
                         self._walk_metric(
                             metric_hdl,
                             metric,
@@ -2262,8 +2331,9 @@ class NpiCoverageBackend(CoverageBackend):
                             rows,
                             handle_callback,
                         )
-                    finally:
-                        self.release_if_handle(metric_hdl)
+            finally:
+                for metric_hdl in metric_handles:
+                    self.release_if_handle(metric_hdl)
         if not recurse_instances:
             return
         children = list(api.call("instance.instance_handles", inst))
@@ -2393,12 +2463,6 @@ class NpiCoverageBackend(CoverageBackend):
         api_full_name = _optional_string(api, "coverage.full_name", hdl)
         if typ == "npiCovCovergroup":
             path = {"covergroup": name}
-            if (
-                group_filter is not None
-                and raw_name not in group_filter
-                and api_full_name not in group_filter
-            ):
-                return
         elif typ == "npiCovCoverpoint":
             path["coverpoint"] = name
         elif typ == "npiCovCross":
@@ -2421,6 +2485,9 @@ class NpiCoverageBackend(CoverageBackend):
                     str(path.get("bin") or ""),
                 ) if value
             ) or name
+        if typ == "npiCovCovergroup" and group_filter is not None:
+            if name not in group_filter and full_name not in group_filter:
+                return
         scope = _validate_functional_identity(api, hdl, full_name, path)
         raw_evidence = {
             "file": _optional_string(api, "coverage.file_name", hdl),
@@ -2750,10 +2817,8 @@ class UrgCoverageBackend(CoverageBackend):
 
     def close(self) -> None:
         if self._npi is not None:
-            try:
-                self._npi.close()
-            finally:
-                self._npi = None
+            self._npi.close()
+            self._npi = None
         self._urg_index = None
 
     def tests(self) -> List[Json]:
@@ -2823,6 +2888,9 @@ class UrgCoverageBackend(CoverageBackend):
 
     def unload_exclusions(self, test: str = "merged") -> None:
         self._exclude_backend().unload_exclusions(test=test)
+
+    def gap_transaction(self, requested: List[Json]):
+        return self._exclude_backend().gap_transaction(requested)
 
     def resolve_gap_payload(self, payload: Json, test: str = "merged") -> Json:
         return self._exclude_backend().resolve_gap_payload(payload, test=test)
@@ -3229,7 +3297,8 @@ def _valid_evidence(evidence: Json) -> bool:
 def _status_flags(api: NpiApiBinding, hdl: Any, test_hdl: Any,
                   covered: int, coverable: int) -> List[str]:
     flags: List[str] = []
-    for method, flag in [
+    values = hdl.status_values(test_hdl) if isinstance(hdl, NativeHandle) else None
+    for index, (method, flag) in enumerate([
         ("has_status_excluded", "excluded"),
         ("has_status_partially_excluded", "partially_excluded"),
         ("has_status_excluded_at_compile_time", "excluded_at_compile_time"),
@@ -3239,13 +3308,14 @@ def _status_flags(api: NpiApiBinding, hdl: Any, test_hdl: Any,
         ("has_status_proven", "proven"),
         ("has_status_attempted", "attempted"),
         ("has_status_partially_attempted", "partially_attempted"),
-    ]:
-        value = _optional_flag(
-            api,
-            f"coverage.{method}",
-            hdl,
-            test_hdl,
-        )
+    ]):
+        if values is None:
+            value = _optional_flag(api, f'coverage.{method}', hdl, test_hdl)
+        else:
+            value = values[index]
+            if value is not None and not isinstance(value, int):
+                api.expect(f'coverage.{method}', hdl, value,
+                           expected='boolean, integer, or null', predicate=lambda _: False)
         if value not in (None, False, 0, -1):
             flags.append(flag)
     if covered >= coverable and coverable > 0:
@@ -3293,17 +3363,3 @@ def _branch_mask_hint(mask: str) -> dict | None:
         hint["encoding"] = "multi_bit"
         hint["one_positions"] = ones
     return hint
-
-
-@contextmanager
-def _redirect_stdout_to_stderr():
-    sys.stdout.flush()
-    sys.stderr.flush()
-    saved = os.dup(1)
-    try:
-        os.dup2(2, 1)
-        yield
-    finally:
-        sys.stdout.flush()
-        os.dup2(saved, 1)
-        os.close(saved)

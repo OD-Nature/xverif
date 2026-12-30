@@ -255,6 +255,13 @@ def _inspect_entry(
         },
         "env_var_names": sorted(entry.env.keys()),
     }
+    if xcov_backend == "urg":
+        worker = Path(entry.env.get("XVERIF_XCOV_NPI_WORKER") or
+                      Path(config.dist_root) / entry.key / "libexec" / "xcov-npi-worker")
+        item["xcov_npi_worker"] = {
+            "path": str(worker),
+            "executable": worker.is_file() and os.access(worker, os.X_OK),
+        }
     manifest = _read_build_manifest(entry.xdebug_bin) or _read_build_manifest(entry.xcov_bin)
     if manifest is not None:
         item["build_manifest"] = manifest
@@ -427,6 +434,10 @@ def _format_text(report: Json) -> str:
             lines.append(
                 f"      xcov={tc['xcov_bin']['path']} (exec={tc['xcov_bin']['executable']})"
             )
+            if "xcov_npi_worker" in tc:
+                worker = tc["xcov_npi_worker"]
+                state = "OK" if worker["executable"] else "MISSING (required for exclusion only)"
+                lines.append(f"      xcov_npi_worker={state}: {worker['path']}")
             if "abi" in tc:
                 for abi_name, abi_info in tc["abi"].items():
                     lines.append(

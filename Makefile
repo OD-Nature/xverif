@@ -25,7 +25,7 @@ xsva:
 	$(MAKE) -C xsva
 
 xcov:
-	$(MAKE) -C xcov
+	$(MAKE) -C xcov all $(if $(strip $(VERDI_HOME)),npi-worker)
 
 xwaveform:
 	$(MAKE) -C xwaveform
@@ -33,11 +33,30 @@ xwaveform:
 dist-xdebug:
 	$(MAKE) -C xdebug TOOLCHAIN_ID="$(TOOLCHAIN_ID)" OUT_DIR="$(DIST_TOOLCHAIN_DIR)"
 
+ifeq ($(XVERIF_XCOV_BACKEND),urg)
+ifeq ($(origin XVERIF_XCOV_NPI_WORKER),undefined)
+DIST_XCOV_TARGET := npi-worker
+dist-xcov:
+	$(MAKE) -C xcov TOOLCHAIN_ID="$(TOOLCHAIN_ID)" OUT_DIR="$(DIST_TOOLCHAIN_DIR)" npi-worker
+else
+DIST_XCOV_TARGET :=
+dist-xcov:
+	@case "$$XVERIF_XCOV_NPI_WORKER" in \
+		/*) echo "SKIP worker build: using explicit XVERIF_XCOV_NPI_WORKER" ;; \
+		*) echo "ERROR: XVERIF_XCOV_NPI_WORKER must be an absolute path" >&2; exit 2 ;; \
+	esac
+endif
+else ifeq ($(or $(XVERIF_XCOV_BACKEND),ucapi),ucapi)
+DIST_XCOV_TARGET := xcov
 dist-xcov:
 	@if [ "$(SKIP_UCAPI_ABI_CHECK)" != "1" ] && [ -n "$${VCS_HOME:-}" ] && [ -f "$${VCS_HOME}/linux64/include/covdb_user.h" ]; then \
 		$(MAKE) -C xcov ucapi-abi-check VCS_HOME="$${VCS_HOME}"; \
 	fi
-	$(MAKE) -C xcov TOOLCHAIN_ID="$(TOOLCHAIN_ID)" OUT_DIR="$(DIST_TOOLCHAIN_DIR)"
+	$(MAKE) -C xcov TOOLCHAIN_ID="$(TOOLCHAIN_ID)" OUT_DIR="$(DIST_TOOLCHAIN_DIR)" all
+else
+dist-xcov:
+	@echo "ERROR: XVERIF_XCOV_BACKEND must be ucapi or urg" >&2; exit 2
+endif
 
 dist: dist-xdebug dist-xcov
 	@mkdir -p "$(DIST_TOOLCHAIN_DIR)"
@@ -57,7 +76,7 @@ dist: dist-xdebug dist-xcov
 			"git_dirty": dirty, \
 			"schema_revision": schema_rev, \
 			"built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), \
-			"targets": ["xdebug", "xcov"], \
+			"targets": "xdebug $(DIST_XCOV_TARGET)".split(), \
 			"verdi_home_set": bool(os.environ.get("VERDI_HOME")), \
 			"vcs_home_set": bool(os.environ.get("VCS_HOME")), \
 		}; \

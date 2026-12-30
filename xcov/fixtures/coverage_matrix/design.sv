@@ -91,6 +91,11 @@ module top;
         drive(2'd2, 4'h8, 4'h7);  // and, high
         drive(2'd3, 4'h9, 4'h6);  // or, high
       end
+      3: begin
+        // Exercise every opcode with both values of a[3].
+        for (int i = 0; i < 8; i++)
+          drive(i[1:0], {i[2], 3'b001}, 4'h1);
+      end
     endcase
     repeat (2) @(posedge clk);
     $finish;

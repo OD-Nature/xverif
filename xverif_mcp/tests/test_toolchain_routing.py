@@ -538,7 +538,7 @@ def test_ucapi_abi_checker_passes_on_matching_header_and_fails_on_drift(tmp_path
 
     ok, msg = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=good_header)
     assert ok is True, msg
-    assert "UCAPI_ABI_OK" in msg
+    assert "UCAPI_ABI_OK checked=98" in msg
 
     # Now tamper one enum constant and confirm detection
     bad_header = tmp_path / "bad" / "covdb_user.h"
@@ -550,6 +550,56 @@ def test_ucapi_abi_checker_passes_on_matching_header_and_fails_on_drift(tmp_path
     ok_bad, msg_bad = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=bad_header)
     assert ok_bad is False
     assert "MISMATCH kCovered vs covdbCovered" in msg_bad
+
+    # The only compatible legacy layout has three known, unused differences.
+    legacy_text = "\n".join(
+        line.replace("covdbScopeName = 45,", "covdbScopeName = 44,")
+            .replace("covdbChecksum = 51,", "covdbChecksum = 50,")
+        for line in header_lines if "covdbStatusCompileTimePruned" not in line
+    ) + "\n"
+    legacy = tmp_path / "legacy" / "covdb_user.h"
+    legacy.parent.mkdir()
+    legacy.write_text(legacy_text, encoding="utf-8")
+    ok, msg = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=legacy)
+    assert ok, msg
+    assert "checked=97 profile=V-2023.12-SP2" in msg
+    assert "covdbScopeName:44/45,covdbChecksum:50/51,covdbStatusCompileTimePruned:absent" in msg
+    # Reject apparent legacy layouts with a status declared in another header.
+    (legacy.parent / "extra.h").write_text(
+        "enum { covdbStatusCompileTimePruned = 32 };\n", encoding="utf-8",
+    )
+    legacy.write_text('#include "extra.h"\n' + legacy_text, encoding="utf-8")
+    ok, msg = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=legacy)
+    assert not ok and "covdbStatusCompileTimePruned" in msg
+    legacy.write_text(legacy_text, encoding="utf-8")
+    # Future uses of the three currently unused constants must block legacy builds.
+    src = tmp_path / "src"
+    (src / "coverage").mkdir(parents=True)
+    (src / "coverage/ucapi_abi.h").write_text(abi_text, encoding="utf-8")
+    for field in ("kScopeName", "kChecksum", "kStatusCompileTimePruned"):
+        (src / "use.cpp").write_text(f"int v = xcov::ucapi::{field};\n", encoding="utf-8")
+        ok, msg = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=legacy, xcov_src_dir=src)
+        assert not ok and field in msg
+    # Even the unrepresented local bit must remain fixed to its declared value.
+    (src / "use.cpp").write_text("", encoding="utf-8")
+    (src / "coverage/ucapi_abi.h").write_text(
+        abi_text.replace("kStatusCompileTimePruned = 16;", "kStatusCompileTimePruned = 32;"),
+        encoding="utf-8",
+    )
+    ok, msg = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=legacy, xcov_src_dir=src)
+    assert not ok and "MISMATCH kStatusCompileTimePruned" in msg
+    for source, field in [
+        (legacy_text.replace("covdbScopeName = 44,", "covdbScopeName = 43,"), "kScopeName"),
+        (legacy_text.replace("covdbScopeName = 44,", "covdbScopeName = 45,"), "kScopeName"),
+        (legacy_text.replace("};", "    covdbStatusCompileTimePruned = 16,\n};"), "kScopeName"),
+        (legacy_text.replace("covdbChecksum = 50,", "covdbChecksum = 51,"), "kChecksum"),
+        (legacy_text.replace("covdbCovered = 17,", "covdbCovered = 99,"), "kCovered"),
+        (good_header.read_text().replace("covdbStatusCompileTimePruned = 16,",
+                                         "covdbStatusCompileTimePruned = 32,"), "kStatusCompileTimePruned"),
+    ]:
+        legacy.write_text(source, encoding="utf-8")
+        ok, msg = check_ucapi_abi.check_ucapi_abi(cxx="g++", header_path=legacy)
+        assert not ok and f"MISMATCH {field}" in msg
 
 
 def test_doctor_and_build_toolchains_dry_run(tmp_path: Path) -> None:
@@ -1399,8 +1449,151 @@ def test_env_builder_isolates_python_schema_dir_ucapi_home_and_fingerprint_track
     assert res.tool_bin == str(alt_repo_a / "tools" / "xcov")
 
 
+@pytest.mark.parametrize("timestamp_only", [False, True])
+def test_numeric_install_versions_match_prefixed_banners(tmp_path: Path, timestamp_only: bool) -> None:
+    doc = _sample_config_dict(tmp_path)
+    cfg = load_toolchains_config({CONFIG_ENV: json.dumps(doc)})
+    db = _write_sample_daidir(
+        tmp_path / "simv.daidir", vcs_ver="V-2023.12-SP2_Full64", verdi_ver=None,
+        vcs_home_path=str(tmp_path / "vcs/2023.12-SP2"),
+        verdi_home_path=str(tmp_path / "verdi/2023.12-SP2"),
+        include_timestamp_only=timestamp_only,
+    )
+    waves = _write_sample_fsdb(
+        tmp_path / "waves.fsdb", vcs_ver="V-2023.12-SP2", verdi_ver="Verdi_V-2023.12-SP2",
+    )
+    resolved = resolve_toolchain_for_session(
+        config=cfg, backend="xdebug", daidir=str(db), fsdb=str(waves),
+    )
+    assert resolved.match_mode == "exact_pair"
+    assert resolved.key == "V-2023.12-SP2"
+    assert resolved.detected["primary"]["verdi_version"] == "2023.12-SP2"
+    assert not resolved.warnings
+    mismatch = _write_sample_fsdb(
+        tmp_path / "mismatch.fsdb", vcs_ver="V-2023.12-SP2", verdi_ver="Verdi_U-2023.12-SP2",
+    )
+    warned = resolve_toolchain_for_session(
+        config=cfg, backend="xdebug", daidir=str(db), fsdb=str(mismatch),
+    )
+    assert warned.key == resolved.key
+    assert any("U-2023.12-SP2" in warning for warning in warned.warnings)
 
 
+def test_release_alias_preserves_patch_and_rejects_ambiguous_prefix(tmp_path: Path) -> None:
+    doc = _sample_config_dict(tmp_path)
+    doc["toolchains"]["U-2023.12-SP2"] = doc["toolchains"]["V-2023.12-SP2"]
+    doc["default"] = "U-2023.12-SP2"
+    cfg = load_toolchains_config({CONFIG_ENV: json.dumps(doc)})
+    for release, expected in [
+        ("2023.12-SP2", "TOOLCHAIN_AMBIGUOUS"),
+        ("V-2023.12-SP1", "TOOLCHAIN_NOT_FOUND"),
+        ("W-2023.12-SP2", "TOOLCHAIN_NOT_FOUND"),
+    ]:
+        db = _write_sample_vdb(tmp_path / (release + ".vdb"), vdb_version=release)
+        with pytest.raises(ToolchainResolutionError) as err:
+            resolve_toolchain_for_session(config=cfg, backend="xcov", vdb=str(db))
+        assert err.value.code == expected
+    db = _write_sample_vdb(tmp_path / "explicit.vdb", vdb_version="V-2023.12-SP2")
+    selected = resolve_toolchain_for_session(config=cfg, backend="xcov", vdb=str(db))
+    assert selected.key == "V-2023.12-SP2"
 
 
+def test_urg_worker_is_scoped_to_selected_profile(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("XVERIF_XCOV_BIN", str(tmp_path / "unrelated-ucapi"))
+    doc = _sample_config_dict(tmp_path)
+    key = "V-2023.12-SP2"
+    env = doc["toolchains"][key]["env"]
+    env["XVERIF_XCOV_BACKEND"] = "urg"
+    worker = "XVERIF_XCOV_NPI_WORKER"
+    old_home = "XVERIF_XCOV_VERDI_HOME"
+    for override in (None, str(tmp_path / "custom-worker")):
+        if override:
+            env[worker] = override
+        cfg = load_toolchains_config({CONFIG_ENV: json.dumps(doc)})
+        result = resolve_toolchain_for_session(
+            config=cfg, backend="xcov", explicit_toolchain=key,
+            base_env={worker: "/stale/worker", old_home: "/stale/verdi",
+                      "LD_LIBRARY_PATH": "/stale/verdi/lib:/usr/lib", "XVERIF_HOME": str(ROOT)},
+        )
+        assert result.tool_bin == str(ROOT / "tools/xcov")
+        _, report = run_doctor(config_arg=json.dumps(doc))
+        tc = next(t for t in report["toolchains"] if t["key"] == key)
+        assert tc["xcov_npi_worker"] == {"path": result.env[worker], "executable": False}
+        assert old_home not in result.env
+        assert "/stale/verdi/" not in result.env["LD_LIBRARY_PATH"]
+        assert result.env[worker] == (override or str(tmp_path / "dist" / key / "libexec/xcov-npi-worker"))
+        lsf_env, _ = prepare_lsf_session_env(result.env, result.entry)
+        assert {worker, old_home} <= set(lsf_env[ENV_KEYS_ENV].split(","))
+        build = subprocess.run(
+            [sys.executable, str(ROOT / "tools/build_toolchains.py"), "--config", json.dumps(doc),
+             "--only", key, "--targets", "xcov", "--dry-run"],
+            text=True, capture_output=True, check=True,
+        )
+        assert (" npi-worker " in build.stdout) == (override is None)
+        assert "check_ucapi_abi.py" not in build.stdout
+        assert " all " not in build.stdout
 
+
+def test_urg_read_only_profile_never_builds_ucapi_or_inherits_worker(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    key = "V-2023.12-SP2"
+    doc = _sample_config_dict(tmp_path)
+    entries = doc["toolchains"]
+    host_worker = str(tmp_path / "foreign-worker")
+    monkeypatch.setenv("XVERIF_XCOV_BACKEND", "urg")
+    monkeypatch.setenv("XVERIF_XCOV_NPI_WORKER", host_worker)
+    _, report = run_doctor(config_arg=json.dumps(doc))
+    tc = next(t for t in report["toolchains"] if t["key"] == key)
+    assert tc["xcov_bin"]["backend"] == "ucapi"
+    assert "xcov_npi_worker" not in tc
+
+    env = entries[key]["env"]
+    env.pop("VERDI_HOME")
+    env["XVERIF_XCOV_BACKEND"] = "urg"
+
+    def plan(*args):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools/build_toolchains.py"), "--config",
+             json.dumps(doc), "--only", key, "--dry-run", *args],
+            text=True, capture_output=True, check=False,
+        )
+
+    default = plan()
+    assert default.returncode == 0, default.stderr
+    assert "SKIP worker build" in default.stdout and "make " not in default.stdout
+    required = plan("--targets", "xcov")
+    assert required.returncode != 0 and "VERDI_HOME" in required.stderr
+    env["XVERIF_XCOV_VERDI_HOME"] = str(tmp_path / "worker-verdi")
+    worker_only = plan("--targets", "xcov", "--clean-build")
+    assert worker_only.returncode == 0, worker_only.stderr
+    assert " clean-npi-worker " in worker_only.stdout and " npi-worker " in worker_only.stdout
+    assert "check_ucapi_abi.py" not in worker_only.stdout and " clean-ucapi " not in worker_only.stdout
+
+
+@pytest.mark.parametrize("name,value", [
+    ("XVERIF_XCOV_NPI_WORKER", "relative/worker"),
+    ("XVERIF_XCOV_NPI_WORKER", ""),
+    ("XVERIF_XCOV_BACKEND", "unknown"),
+])
+def test_toolchain_rejects_invalid_coverage_settings(tmp_path: Path, name: str, value: str) -> None:
+    doc = _sample_config_dict(tmp_path)
+    doc["toolchains"]["V-2023.12-SP2"]["env"][name] = value
+    with pytest.raises(ToolchainConfigError, match=name):
+        load_toolchains_config({CONFIG_ENV: json.dumps(doc)})
+
+
+def test_xdebug_profile_clean_preserves_coverage_worker(tmp_path: Path) -> None:
+    # Both binaries share a distributed libexec directory. Clean one in isolation.
+    out = tmp_path / "profile"
+    engine = _make_executable(out / "libexec/xdebug-engine")
+    worker = _make_executable(out / "libexec/xcov-npi-worker")
+    _make_executable(out / "xdebug")
+    subprocess.run(
+        ["make", "-C", str(ROOT / "xdebug"), "clean", f"BUILD={tmp_path / 'obj'}",
+         f"OUT_DIR={out}", f"VERDI_HOME={tmp_path / 'sdk'}"],
+        check=True, capture_output=True, text=True,
+    )
+    assert not engine.exists()
+    assert not (out / "xdebug").exists()
+    assert worker.is_file()

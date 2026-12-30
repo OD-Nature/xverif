@@ -1,5 +1,33 @@
 version: xverif-fixture-registry.v1
 fixtures:
+  - id: xcov.functional_scores
+    build_capabilities: [make, vcs, npi]
+    source_dir: xcov/fixtures/functional_scores
+    inputs: [Makefile, functional_scores.sv]
+    builder:
+      argv: [make, fixture, "RUN_DIR={resources}"]
+      cwd: "{source}"
+      timeout_sec: 1200
+    outputs:
+      - {name: vdb, path: functional_scores.vdb, kind: dir}
+    probes:
+      - argv: [python3, "{repo}/testinfra/leaf/probe_fixture.py", --resources, "{resources}", --text-glob, functional_scores.vdb/.vdb_version]
+    tool_env: [VCS_HOME, VERDI_HOME]
+
+  - id: xcov.no_functional
+    build_capabilities: [make, vcs, npi]
+    source_dir: xcov/fixtures/no_functional
+    inputs: [Makefile, design.sv]
+    builder:
+      argv: [make, fixture, "RUN_DIR={resources}"]
+      cwd: "{source}"
+      timeout_sec: 1200
+    outputs:
+      - {name: vdb, path: no_functional.vdb, kind: dir}
+    probes:
+      - argv: [python3, "{repo}/testinfra/leaf/probe_fixture.py", --resources, "{resources}", --text-glob, no_functional.vdb/.vdb_version]
+    tool_env: [VCS_HOME, VERDI_HOME]
+
   - id: xcov.exclusion
     build_capabilities: [make, vcs, npi]
     source_dir: xcov/fixtures/exclusion
@@ -39,6 +67,7 @@ fixtures:
     outputs:
       - {name: full_case1, path: full_case1.vdb, kind: dir}
       - {name: full_case2, path: full_case2.vdb, kind: dir}
+      - {name: full_covered, path: full_covered.vdb, kind: dir}
       - {name: full_case1_repeat, path: full_case1_repeat.vdb, kind: dir}
       - {name: full_combined, path: full_combined.vdb, kind: dir}
       - {name: full_merged, path: full_merged.vdb, kind: dir}
@@ -574,6 +603,21 @@ fixtures:
       - argv: [python3, "{repo}/testinfra/leaf/probe_fixture.py", --resources, "{resources}", --xdebug, "{repo}/tools/xdebug", --fsdb-glob, "cases/*/out/waves.fsdb", --daidir-glob, "cases/*/out/simv.daidir"]
         timeout_sec: 1200
     tool_env: [VERDI_HOME]
+
+  - id: xdebug.rc_arrays
+    build_capabilities: [make, vcs, npi]
+    source_dir: xdebug/testdata/waveform/rc_arrays
+    inputs: [Makefile, "*.sv"]
+    builder:
+      argv: [make, fixture, "RUN_DIR={resources}/out"]
+      cwd: "{source}"
+      timeout_sec: 600
+    outputs:
+      - {name: fsdb, path: out/waves.fsdb, kind: file, min_bytes: 1024}
+      - {name: simulation_log, path: out/run.log, kind: file, min_bytes: 1}
+    probes:
+      - argv: [python3, "{repo}/testinfra/leaf/probe_fixture.py", --resources, "{resources}", --xdebug, "{repo}/tools/xdebug", --fsdb-glob, out/waves.fsdb, --text-glob, out/run.log, --require-text, RC_ARRAYS_PASS]
+    tool_env: [VCS_HOME, VERDI_HOME]
 
   - id: xdebug.xif_event
     build_capabilities: [make, vcs, npi, vendored_xif]

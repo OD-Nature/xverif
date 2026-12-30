@@ -1,10 +1,32 @@
 # xdebug 架构说明书维护日志
 
+## 2026-12-30 多版本部署与分卷表格回归
+
+- `table.export` 的时钟列扫描继续使用已打开的 VF 句柄。分卷回归分别检查沿前、沿后、固定周期以及切点两侧的信号值，比较含时钟列的文件和不含时钟列的预览。
+- 保留会话独立工作目录和工具链环境隔离。数字目录名允许唯一的发行字母别名，歧义显式报错。分版本 xdebug 清理只处理自己的引擎，保留共用 libexec 目录中的覆盖率 worker。
+
 ## 2026-12-29 波形热路径性能优化与原生流式 `table.export` Action
 
 - **异常检测与四态快速路径**：`xdebug_core::fsdb_raw_has_xz` 与 `contains_xz_value` 改为零分配快速扫描（修复宽总线 1024-bit 走 `hex` 反复展开问题）；新增 `src/waveform/io/vct_scanner.{h,cpp}`，`signal.anomaly.inspect` 改用 `npiFsdbBinStrVal` 单遍流式 VCT 扫描（5,324 ms → ~129 ms，提速 41×，保持 findings/counts 逐项等价）。
 - **大窗口时钟扫描 L1/L2 双层升级**：`Expression` 与 `StreamExpression` 新增编译期槽位索引（`bind_slots` / `evaluate_slots`）消除每拍 `std::map` 查找；新增独立会话级 `ClockEdgeCache`（`src/waveform/io/clock_edge_cache.{h,cpp}`，默认 64 MiB LRU，与 `AnalysisRepository` 完全隔离，小窗首次跳过冷建并于第 2 次自动预热）与 `ClockIntervalScanner`（`src/waveform/common/clock_interval_scanner.{h,cpp}`，按非时钟变化推进并二分切分时钟沿区间），接入 `event.find`（含 `record_cap` 有界记录构造）、`signal.statistics` 与 `window.verify`，大窗口热态延迟降幅 20–100×。
 - **流式表格导出与 `list.export` 提速**：`waveform_exporter.cpp` 改为单 VCT 流式扫描 + 单遍 `value/known_mask` 编码 + 256 KiB 缓冲写入（`list.export(u64bin)` 1,330 ms → 400 ms，输出 100% 逐字节一致）；新增 `StreamingTableExporter` 与一等公开 action `table.export`（支持 `signals`/`list`/`axi`/`apb`/`ahb`、`raw`/`clock_edge`/`period`、`csv`/`tsv`、`hex`/`bin`/`dec`、`tick`/`ps`/`ns`/`us`、`skip_no_transition`、`max_rows`、原子落盘与有界预览），全窗 29 信号 raw CSV 达 ~102 MiB/s（3.3× 快于 `fsdbreport -csv`），`clock_edge` 达 ~249 MiB/s（31× 快于 `fsdbreport -strobe`）。
+
+## 2026-12-29 VF 分卷采样
+
+- 在 2023.12-SP2 中，L1 向量读取会相对引擎目录重开 VF 成员。扫描初始化对
+  `.vf` 直接使用已解析的 NPI 句柄和原始进制，普通 FSDB 继续使用 L1 向量读取。
+  用 `xdebug.axi_vip` 的六分卷握手记录和 `xdebug.vf_switch` 检查跨段取值。
+
+## 2026-12-29 nWave RC、接口驱动与会话回归
+
+- `nwave.rc.generate` 按 FSDB scope 和完整信号名区分层次与成员。信号和表达式 alias
+  共用解析结果，未找到信号时返回 `SIGNAL_NOT_FOUND` 并保留原 RC。嵌套子组依次闭合。
+  `xdebug.rc_arrays` 与 XIF 用例覆盖数组、切片、枚举和表达式。
+- active driver 沿 NPI 的 modport 和输入连接展开。跨 FF 的非阻塞赋值按沿前值追踪，
+  接口用例同时核对目标赋值和未激活分支。X 溯源的 tmerge 分析复用展开后的静态候选。
+- 保留长 UDS 的私有短路径策略，在启动前拒绝仍超限的路径。会话测试核对实际
+  socket 的权限、健康检查、查询及清理，并对测试自有的 UDS 和 file 引擎注入
+  SIGSTOP，检查进程内 RPC 超时收容及 `terminated_on_timeout` 记录。
 
 ## 2026-12-29 多版本 VCS/Verdi 统一编译目录与 MCP / SDK-free CLI 路由
 

@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,12 +186,19 @@ def build_entry(
                 )
             print(f"SKIP xdebug for '{entry.key}': VERDI_HOME is not configured")
             continue
-        if target == "xcov" and child_env.get("XVERIF_XCOV_BACKEND") == "urg":
-            if not explicit_targets:
-                print(
-                    f"SKIP C++ xcov for '{entry.key}': XVERIF_XCOV_BACKEND=urg uses repo wrapper"
-                )
+        if target == "xcov" and entry.env.get("XVERIF_XCOV_BACKEND") == "urg":
+            # The URG launcher comes from XVERIF_HOME. Only its per-SDK
+            # exclusion worker belongs in dist, never a UCAPI executable.
+            if "XVERIF_XCOV_NPI_WORKER" in entry.env:
+                print(f"SKIP worker build for '{entry.key}': using explicit XVERIF_XCOV_NPI_WORKER")
                 continue
+            if not (child_env.get("XVERIF_XCOV_VERDI_HOME") or child_env.get("VERDI_HOME")):
+                message = "XVERIF_XCOV_VERDI_HOME or VERDI_HOME is required for the URG exclusion worker"
+                if explicit_targets:
+                    raise RuntimeError(f"toolchain '{entry.key}': {message}")
+                print(f"SKIP worker build for '{entry.key}': {message}")
+                continue
+            target = "npi-worker"
         effective_targets.append(target)
 
     if not effective_targets:
@@ -243,6 +249,25 @@ def build_entry(
                 dry_run=dry_run,
             )
 
+        if "npi-worker" in effective_targets:
+            worker_dir = str(build_source / "xcov")
+            if clean_build:
+                _run_make(
+                    ["make", "-C", worker_dir, "clean-npi-worker", *make_vars],
+                    cwd=build_source,
+                    env=child_env,
+                    dry_run=dry_run,
+                )
+            _run_make(
+                [
+                    "make", f"-j{jobs}", "-C", worker_dir, "npi-worker",
+                    *make_vars, f"XCOV_WORKER_PATCH_SHA256={patch_sha256 or ''}",
+                ],
+                cwd=build_source,
+                env=child_env,
+                dry_run=dry_run,
+            )
+
         if "xcov" in effective_targets:
             xcov_target_path = Path(entry.xcov_bin)
             xcov_vars = list(make_vars)
@@ -276,7 +301,7 @@ def build_entry(
                     )
             if clean_build:
                 _run_make(
-                    ["make", "-C", str(build_source / "xcov"), "clean", *xcov_vars],
+                    ["make", "-C", str(build_source / "xcov"), "clean-ucapi", *xcov_vars],
                     cwd=build_source,
                     env=child_env,
                     dry_run=dry_run,
@@ -333,7 +358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--targets",
         default=None,
-        help="Comma-separated targets to build: xdebug, xcov (default: xdebug,xcov).",
+        help="Comma-separated targets (default: xdebug,xcov). For URG profiles, xcov builds only the NPI worker.",
     )
     parser.add_argument("-j", "--jobs", type=int, default=max(1, min(os.cpu_count() or 1, 8)))
     parser.add_argument("--clean-build", action="store_true", help="Clean per-toolchain build dir before building.")

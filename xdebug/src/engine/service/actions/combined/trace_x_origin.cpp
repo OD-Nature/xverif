@@ -126,6 +126,7 @@ struct DependencyResult {
     bool dynamic_select = false;
     bool external_input = false;
     bool had_driver_evidence = false;
+    bool modport_limit_reached = false;
     std::vector<std::string> limitations;
 };
 
@@ -317,8 +318,10 @@ DependencyResult collect_dependencies(XTraceContext& ctx,
     } else {
         trcOption_t options = trcOptionDefault;
         options.reportControl = true;
+        drvLoadStmtVec_t static_candidates;
         ActiveTraceResolveResult resolved = resolve_active_driver_precise(
-            ctx.fsdb, signal_handle.get(), point.signal, point.time, options);
+            ctx.fsdb, signal_handle.get(), point.signal, point.time, options, &static_candidates);
+        result.modport_limit_reached = resolved.modport_limit_reached;
         for (const auto& limitation : resolved.limitations) result.limitations.push_back(limitation);
         if (!resolved.active.activeTime.empty()) result.active_time = resolved.active.activeTime;
 
@@ -374,15 +377,10 @@ DependencyResult collect_dependencies(XTraceContext& ctx,
         // driver candidates and still require the waveform dependency itself
         // to be X before creating a branch.
         if (has_active_control && !has_active_assignment) {
-            drvLoadStmtVec_t static_candidates;
-            int static_rc = npi_trace_driver_by_hdl2(
-                signal_handle.get(), static_candidates, true, nullptr, options);
-            if (static_rc > 0) {
-                for (const auto& statement : static_candidates) {
-                    if (!statement.useHdl || active_statement_handles.count(statement.useHdl)) continue;
-                    std::string kind = statement_kind(npi_get(npiType, statement.useHdl));
-                    if (kind == "assignment") collect_statement(statement, false);
-                }
+            for (const auto& statement : static_candidates) {
+                if (!statement.useHdl || active_statement_handles.count(statement.useHdl)) continue;
+                std::string kind = statement_kind(npi_get(npiType, statement.useHdl));
+                if (kind == "assignment") collect_statement(statement, false);
             }
         }
     }
@@ -658,6 +656,11 @@ public:
 
             DependencyResult dependency_result =
                 collect_dependencies(trace_ctx, chain.current, limitations);
+            if (dependency_result.modport_limit_reached) {
+                stop_chain(chain, "limit", "max_modport_boundaries", false);
+                chains[index] = chain;
+                continue;
+            }
             Json hop = {
                 {"index", static_cast<int>(chain.hops.size())},
                 {"chain_id", chain.chain_id},

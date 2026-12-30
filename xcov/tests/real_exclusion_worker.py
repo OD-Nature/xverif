@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 from pathlib import Path
 import sys
@@ -39,14 +40,26 @@ def _target(rows: list[dict], metric: str, *, uncovered: bool = False) -> dict:
     return candidates[0]
 
 
-def _identity(row: dict) -> str:
-    return json.dumps(coverage_identity_for_row(row), sort_keys=True)
-
-
-def _excluded_objects(backend: CanonicalCoverageBackend) -> set[str]:
+def _excluded_objects(
+    backend: CanonicalCoverageBackend, *, expected_ref: str | None = None,
+) -> set[str]:
     rows = backend.items(test="merged")
-    assert len({_identity(row) for row in rows}) == len(rows), "fixture identities must be unique"
-    return {_identity(row) for row in rows if "excluded_at_report_time" in row["status"]}
+    # The 2023 SDK can publish the same readable identity for distinct bins.
+    # References are unique only within this session. Enumerate equal rows
+    # in the full traversal before filtering to compare the same VDB on reopen.
+    assert len({row["coverage_ref"] for row in rows}) == len(rows)
+    occurrences: Counter[str] = Counter()
+    excluded = set()
+    excluded_refs = set()
+    for row in rows:
+        identity = json.dumps(coverage_identity_for_row(row), sort_keys=True)
+        occurrences[identity] += 1
+        if "excluded_at_report_time" in row["status"]:
+            excluded.add(f"{occurrences[identity]}:{identity}")
+            excluded_refs.add(row["coverage_ref"])
+    if expected_ref is not None:
+        assert expected_ref in excluded_refs
+    return excluded
 
 
 def run_default(vdb: str, output_dir: Path) -> dict:
@@ -85,8 +98,7 @@ def run_default(vdb: str, output_dir: Path) -> dict:
             added = backend.set_exclusion(ref, True)
             repeated = backend.set_exclusion(ref, True)
             if metric in inputs:
-                individual[metric] = _excluded_objects(backend)
-                assert _identity(target) in individual[metric]
+                individual[metric] = _excluded_objects(backend, expected_ref=ref)
                 backend.save_exclusions(str(inputs[metric]))
             removed = backend.set_exclusion(ref, False)
             matrix[metric] = [added["status"], repeated["status"], removed["status"]]
@@ -127,18 +139,17 @@ def run_strict(vdb: str) -> dict:
         NpiCoverageBackend(vdb, exclusion_policy="strict")
     )
     try:
-        rows = backend.items(metrics=["line"], test="merged")
-        covered = next(
-            row
-            for row in rows
-            if row["type"] == "npiCovStmtBin"
-            and (row["coverable"] or 0) > 0
-            and row["covered"] == row["coverable"]
-        )
-        uncovered = _target(rows, "line", uncovered=True)
-        denied = backend.set_exclusion(covered["coverage_ref"], True)
-        allowed = backend.set_exclusion(uncovered["coverage_ref"], True)
-        return {"covered": denied["status"], "uncovered": allowed["status"]}
+        rows = backend.items(test="merged")
+        result = {}
+        for metric, types in SCORE_TYPES.items():
+            covered = next(row for row in rows if row["metric"] == metric
+                           and row["type"] in types and (row["coverable"] or 0) > 0
+                           and row["covered"] == row["coverable"])
+            uncovered = _target(rows, metric, uncovered=True)
+            denied = backend.set_exclusion(covered["coverage_ref"], True)
+            allowed = backend.set_exclusion(uncovered["coverage_ref"], True)
+            result[metric] = {"covered": denied["status"], "uncovered": allowed["status"]}
+        return result
     finally:
         backend.close()
 

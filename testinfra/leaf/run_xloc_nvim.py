@@ -12,7 +12,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="xloc-nvim-") as temporary:
         env = os.environ.copy()
         env["XLOC_NVIM_PLUGIN"] = str(root / "nvim")
-        env["XLOC_NVIM_TMP"] = temporary
+        # Neovim canonicalizes buffer paths even when TMPDIR is a symlink.
+        env["XLOC_NVIM_TMP"] = str(Path(temporary).resolve())
         return subprocess.run(
             ["nvim", "--headless", "-u", "NONE", "-n", "-l", "nvim/checks/xloc_smoke.lua"],
             cwd=root,
