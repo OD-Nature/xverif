@@ -1,13 +1,14 @@
 """Hermetic unit tests for session.open LSF/Slurm args and cache budget overrides."""
 from __future__ import annotations
 
+import shlex
 import sys
 from pathlib import Path
 
 import pytest
 
 
-def test_bsub_args_parse_and_override_replaces_default_flags() -> None:
+def test_lsf_bsub_args_parse_and_override_replaces_default_flags() -> None:
     from xverif_loop.lsf.bsub import BsubOptions, BsubRunner, parse_bsub_args
 
     parsed = parse_bsub_args(
@@ -53,7 +54,9 @@ def test_bsub_args_parse_and_override_replaces_default_flags() -> None:
     assert "small_hosts" not in override_argv
 
     # Python -m fake_bsub executable prefix stays locked under override.
-    fake_runner = BsubRunner(f"{sys.executable} -m xverif_loop.lsf.fake_bsub -M 1024")
+    fake_runner = BsubRunner(shlex.join([
+        sys.executable, "-m", "xverif_loop.lsf.fake_bsub", "-M", "1024",
+    ]))
     fake_argv = fake_runner.build(
         ["xdebug", "--stdio-loop"],
         BsubOptions(job_name="j2", wall_time="60", bsub_args="-q gls_q -M 262144"),
@@ -77,17 +80,17 @@ def test_bsub_args_parse_and_override_replaces_default_flags() -> None:
         "-W 60",
         "-env all",
         "-K",
-        "-o /tmp/out",
-        "-e /tmp/err",
-        "-i /tmp/in",
-        "-E '/bin/sh -c id'",
-        "-Ep '/bin/sh -c id'",
-        "-L /bin/bash",
-        "-cwd /tmp",
+        "-o job.out",
+        "-e job.err",
+        "-i job.in",
+        "-E 'sh -c id'",
+        "-Ep 'sh -c id'",
+        "-L bash",
+        "-cwd .",
         "-- -M 262144",
         "-q q1 -q q2",
         "-M",
-        "-x /bin/sh",
+        "-x sh",
         "bsub -M 262144",
         "-unknown 1",
     ],
@@ -99,7 +102,7 @@ def test_bsub_args_rejects_managed_unsafe_and_positional_tokens(bad_args: str) -
         parse_bsub_args(bad_args)
 
 
-def test_salloc_args_parse_and_override_replaces_default_flags() -> None:
+def test_slurm_salloc_args_parse_and_override_replaces_default_flags() -> None:
     from xverif_loop.slurm.salloc import SallocOptions, SallocRunner, parse_salloc_args
 
     parsed = parse_salloc_args(
@@ -143,7 +146,9 @@ def test_salloc_args_parse_and_override_replaces_default_flags() -> None:
     assert "default_acct" not in override_argv
 
     # Python -m fake_salloc executable prefix stays locked under override.
-    fake_runner = SallocRunner(f"{sys.executable} -m xverif_loop.slurm.fake_salloc --mem=4G")
+    fake_runner = SallocRunner(shlex.join([
+        sys.executable, "-m", "xverif_loop.slurm.fake_salloc", "--mem=4G",
+    ]))
     fake_argv = fake_runner.build(
         ["xdebug", "--stdio-loop"],
         SallocOptions(job_name="j2", wall_time="60", salloc_args="--partition=gls --mem=256G"),
@@ -173,14 +178,14 @@ def test_salloc_args_parse_and_override_replaces_default_flags() -> None:
         "--ntasks=4",
         "-- --mem=256G",
         "--export=NONE",
-        "--prolog=/bin/sh",
-        "-D /tmp",
-        "--chdir=/tmp",
-        "-o /tmp/out",
+        "--prolog=sh",
+        "-D .",
+        "--chdir=.",
+        "-o job.out",
         "-p q1 --partition=q2",
         "--mem",
         "--mem=",
-        "--exclusive /bin/sh",
+        "--exclusive sh",
         "salloc --mem=256G",
         "--unknown=1",
     ],
@@ -406,14 +411,19 @@ def test_wrapper_param_contract_and_mcp_tool_descriptions() -> None:
     assert "salloc_args" in cov_props and cov_props["salloc_args"].get("description")
 
 
-def test_security_adversarial_bsub_and_salloc_parsing_and_prefix_locking() -> None:
+def test_security_adversarial_bsub_and_salloc_parsing_and_prefix_locking(tmp_path: Path) -> None:
     from xverif_loop.lsf.bsub import BsubOptions, BsubRunner, parse_bsub_args
     from xverif_loop.sessions.scheduler import split_scheduler_command
     from xverif_loop.slurm.salloc import SallocOptions, SallocRunner, parse_salloc_args
 
+    site = tmp_path / "site wrappers"
+    py_salloc_path = str(site / "salloc_wrapper.py")
+    sh_bsub_path = str(site / "bsub.sh")
+    py_bsub_path = str(site / "bsub.py")
+
     # P0-1: Slurm --nice space-separated RCE must be rejected; bare --nice & --nice=<int> allowed.
     for bad_nice in (
-        "--nice /bin/sh -c 'id'",
+        "--nice sh -c 'id'",
         "--nice 100",
         "--nice=abc",
         "--nice=--exclusive",
@@ -445,31 +455,31 @@ def test_security_adversarial_bsub_and_salloc_parsing_and_prefix_locking() -> No
         ["bsub", "-m", "small_hosts", "-M", "16384"], source="XVERIF_LSF_BSUB"
     ) == (["bsub"], ["-m", "small_hosts", "-M", "16384"])
     assert split_scheduler_command(
-        ["/usr/bin/python3", "/opt/site/salloc_wrapper.py", "--mem=16G"],
+        [sys.executable, py_salloc_path, "--mem=16G"],
         source="XVERIF_SLURM_SALLOC",
-    ) == (["/usr/bin/python3", "/opt/site/salloc_wrapper.py"], ["--mem=16G"])
+    ) == ([sys.executable, py_salloc_path], ["--mem=16G"])
     assert split_scheduler_command(
-        ["/usr/bin/python3", "-u", "-m", "xverif_loop.lsf.fake_bsub", "-M", "1024"],
+        [sys.executable, "-u", "-m", "xverif_loop.lsf.fake_bsub", "-M", "1024"],
         source="XVERIF_LSF_BSUB",
-    ) == (["/usr/bin/python3", "-u", "-m", "xverif_loop.lsf.fake_bsub"], ["-M", "1024"])
+    ) == ([sys.executable, "-u", "-m", "xverif_loop.lsf.fake_bsub"], ["-M", "1024"])
     assert split_scheduler_command(
         ["env", "FOO=1", "bsub", "-M", "1024"], source="XVERIF_LSF_BSUB"
     ) == (["env", "FOO=1", "bsub"], ["-M", "1024"])
     assert split_scheduler_command(
-        ["sh", "/opt/site/bsub.sh", "-M", "1024"], source="XVERIF_LSF_BSUB"
-    ) == (["sh", "/opt/site/bsub.sh"], ["-M", "1024"])
+        ["sh", sh_bsub_path, "-M", "1024"], source="XVERIF_LSF_BSUB"
+    ) == (["sh", sh_bsub_path], ["-M", "1024"])
     with pytest.raises(ValueError):
-        split_scheduler_command(["/usr/bin/python3"], source="XVERIF_SLURM_SALLOC")
+        split_scheduler_command([sys.executable], source="XVERIF_SLURM_SALLOC")
     with pytest.raises(ValueError):
         split_scheduler_command(["sh", "-c", "echo hi"], source="XVERIF_LSF_BSUB")
 
     # Python wrapper script stays locked under salloc_args="-c 8" (never turns into python3 -c!).
-    py_salloc = SallocRunner("/usr/bin/python3 /opt/site/salloc_wrapper.py --mem=16G")
+    py_salloc = SallocRunner(shlex.join([sys.executable, py_salloc_path, "--mem=16G"]))
     argv = py_salloc.build(
         ["xdebug", "--stdio-loop"],
         SallocOptions(job_name="j1", wall_time="60", salloc_args="--mem=256G -c 8"),
     )
-    assert argv[:4] == ["/usr/bin/python3", "/opt/site/salloc_wrapper.py", "--mem=256G", "-c"]
+    assert argv[:4] == [sys.executable, py_salloc_path, "--mem=256G", "-c"]
 
     # bsub -m small_hosts can be cleanly overridden by bsub_args="-m bigmem_hosts".
     host_bsub = BsubRunner("bsub -m small_hosts -M 16384")
@@ -487,9 +497,9 @@ def test_security_adversarial_bsub_and_salloc_parsing_and_prefix_locking() -> No
         "salloc -t60",
         "salloc -pfoo",
         "salloc --partition=foo",
-        "perl /opt/site/salloc.pl",
+        shlex.join(["perl", str(site / "salloc.pl")]),
         "sg eda salloc",
-        "salloc --mem=16G /bin/sh",
+        shlex.join(["salloc", "--mem=16G", sys.executable]),
     ):
         with pytest.raises(ValueError):
             SallocRunner(bad_salloc_cmd).build(
@@ -502,8 +512,8 @@ def test_security_adversarial_bsub_and_salloc_parsing_and_prefix_locking() -> No
         "bsub -qfoo",
         "bsub -q q0",
         "bsub -R 'select[mem>1]'",
-        "perl /opt/site/bsub.pl",
-        "bsub -M 16384 /bin/sh",
+        shlex.join(["perl", str(site / "bsub.pl")]),
+        shlex.join(["bsub", "-M", "16384", sys.executable]),
     ):
         with pytest.raises(ValueError):
             BsubRunner(bad_bsub_cmd).build(
@@ -523,36 +533,36 @@ def test_security_adversarial_bsub_and_salloc_parsing_and_prefix_locking() -> No
 
     # P0-1 / P1-1 / P2-2: pypy3, python3.13t, chained env, bash -eu, compact python flags, and python -I vs bsub -I.
     assert split_scheduler_command(
-        ["pypy3", "/opt/site/salloc_wrapper.py", "--mem=16G"], source="XVERIF_SLURM_SALLOC"
-    ) == (["pypy3", "/opt/site/salloc_wrapper.py"], ["--mem=16G"])
+        ["pypy3", py_salloc_path, "--mem=16G"], source="XVERIF_SLURM_SALLOC"
+    ) == (["pypy3", py_salloc_path], ["--mem=16G"])
     assert split_scheduler_command(
-        ["python3.13t", "/opt/site/salloc_wrapper.py", "--mem=16G"], source="XVERIF_SLURM_SALLOC"
-    ) == (["python3.13t", "/opt/site/salloc_wrapper.py"], ["--mem=16G"])
+        ["python3.13t", py_salloc_path, "--mem=16G"], source="XVERIF_SLURM_SALLOC"
+    ) == (["python3.13t", py_salloc_path], ["--mem=16G"])
     assert split_scheduler_command(
         ["env", "FOO=1", "env", "BAR=2", "bsub", "-M", "1024"], source="XVERIF_LSF_BSUB"
     ) == (["env", "FOO=1", "env", "BAR=2", "bsub"], ["-M", "1024"])
     assert split_scheduler_command(
-        ["bash", "-eu", "/opt/site/bsub.sh", "-M", "1024"], source="XVERIF_LSF_BSUB"
-    ) == (["bash", "-eu", "/opt/site/bsub.sh"], ["-M", "1024"])
+        ["bash", "-eu", sh_bsub_path, "-M", "1024"], source="XVERIF_LSF_BSUB"
+    ) == (["bash", "-eu", sh_bsub_path], ["-M", "1024"])
     assert split_scheduler_command(
-        ["bash", "--", "/opt/site/bsub.sh", "-M", "1024"], source="XVERIF_LSF_BSUB"
-    ) == (["bash", "--", "/opt/site/bsub.sh"], ["-M", "1024"])
+        ["bash", "--", sh_bsub_path, "-M", "1024"], source="XVERIF_LSF_BSUB"
+    ) == (["bash", "--", sh_bsub_path], ["-M", "1024"])
     assert split_scheduler_command(
         ["python3", "-uB", "-mfake_mod", "-M", "1024"], source="XVERIF_LSF_BSUB"
     ) == (["python3", "-uB", "-mfake_mod"], ["-M", "1024"])
     assert split_scheduler_command(
-        ["python3", "--", "/opt/site/bsub.py", "-M", "1024"], source="XVERIF_LSF_BSUB"
-    ) == (["python3", "--", "/opt/site/bsub.py"], ["-M", "1024"])
+        ["python3", "--", py_bsub_path, "-M", "1024"], source="XVERIF_LSF_BSUB"
+    ) == (["python3", "--", py_bsub_path], ["-M", "1024"])
     with pytest.raises(ValueError, match="unsupported env flag"):
         split_scheduler_command(["env", "-S", "bsub -M 1024"], source="XVERIF_LSF_BSUB")
     with pytest.raises(ValueError):
         split_scheduler_command(["python3", "-c", "import os"], source="XVERIF_SLURM_SALLOC")
 
     # P1-1: python3 -I <wrapper> must STILL emit bsub -I after the wrapper script!
-    iso_argv = BsubRunner("python3 -I /opt/site/bsub_wrapper.py").build(
+    iso_argv = BsubRunner(shlex.join(["python3", "-I", py_bsub_path])).build(
         ["xdebug", "--stdio-loop"], BsubOptions(queue="q1", job_name="j1", wall_time="60")
     )
-    assert iso_argv[:3] == ["python3", "-I", "/opt/site/bsub_wrapper.py"]
+    assert iso_argv[:3] == ["python3", "-I", py_bsub_path]
     assert "-I" in iso_argv[3:]
 
     # P3-2: --exclusive=user reports clear boolean flag error instead of self-contradiction.
@@ -622,7 +632,7 @@ def test_effective_scheduler_args_truth_matches_argv_on_queue_or_resource_overri
         )
 
 
-def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
+def test_sdk_free_lsf_wrapper_separates_bsub_and_cache_args_from_native_args(
     tmp_path: Path,
 ) -> None:
     from xverif_loop.config import resolve_mcp_runtime_config
@@ -640,12 +650,7 @@ def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
         recorded["debug"] = kwargs
         return {"ok": False, "error": {"code": "SYNTHETIC_STOP", "message": "stop"}}
 
-    def fake_cov_open(**kwargs):
-        recorded["cov"] = kwargs
-        return {"ok": False, "error": {"code": "SYNTHETIC_STOP", "message": "stop"}}
-
     service.debug.open_session = fake_debug_open  # type: ignore[method-assign]
-    service.cov.open_session = fake_cov_open  # type: ignore[method-assign]
 
     # SDK-free native.request for xdebug session.open extracts scheduler & cache args and strips them from native_open_args.
     service.dispatch({
@@ -679,7 +684,7 @@ def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
     assert dbg["clock_edge_cache_max_bytes"] == 268435456
     assert dbg["native_open_args"] == {"name": "sdk_free_big"}
 
-    # UDS debug.session.open forwards all cache & scheduler params; cov.session.open rejects cache params.
+    # UDS debug.session.open forwards both cache and scheduler parameters.
     service.dispatch({
         "id": "r2",
         "method": "debug.session.open",
@@ -693,6 +698,17 @@ def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
     assert recorded["debug"]["bsub_args"] == "-q bigmem -M 262144"
     assert recorded["debug"]["npi_vc_cache_max_bytes"] == 67108864
 
+
+def test_sdk_free_wrapper_rejects_xcov_cache_and_null_overrides_before_launch(tmp_path: Path) -> None:
+    from xverif_loop.config import resolve_mcp_runtime_config
+    from xverif_loop.wrapper import LoopWrapperService
+
+    runtime = resolve_mcp_runtime_config({
+        "HOME": str(tmp_path),
+        "XVERIF_MCP_LOG_DIR": str(tmp_path / "logs"),
+        "XVERIF_MCP_BACKEND": "lsf",
+    })
+    service = LoopWrapperService(runtime=runtime)
     cov_reject = service.dispatch({
         "id": "r3",
         "method": "cov.session.open",
@@ -706,8 +722,7 @@ def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
     assert cov_reject["error"]["code"] == "INVALID_PARAMS"
 
     # Real cov manager in SDK-free native.request rejects xdebug cache arg pre-launch.
-    service2 = LoopWrapperService(runtime=runtime)
-    cov_native_reject = service2.dispatch({
+    cov_native_reject = service.dispatch({
         "id": "r4",
         "method": "native.request",
         "params": {
@@ -728,7 +743,7 @@ def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
     assert cov_native_reject["result"]["transport"]["error"]["code"] == "INVALID_ARGUMENT"
 
     # P2-4: Explicit JSON null for scheduler or cache keys must be rejected, never silently dropped.
-    null_bsub = service2.dispatch({
+    null_bsub = service.dispatch({
         "id": "r5",
         "method": "native.request",
         "params": {
@@ -745,7 +760,7 @@ def test_sdk_free_wrapper_dispatch_extracts_and_strips_scheduler_and_cache_args(
     assert null_bsub["result"]["transport"]["ok"] is False
     assert null_bsub["result"]["transport"]["error"]["code"] == "INVALID_SCHEDULER_OPTION"
 
-    null_cache = service2.dispatch({
+    null_cache = service.dispatch({
         "id": "r6",
         "method": "native.request",
         "params": {
@@ -775,11 +790,11 @@ def test_single_sided_analysis_cache_preflight_respects_toolchain_env(
     dist = tmp_path / "dist"
     tc_bin = dist / "V-2025" / "xdebug"
     tc_bin.parent.mkdir(parents=True)
-    tc_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    tc_bin.write_text("#!/usr/bin/env sh\nexit 1\n", encoding="utf-8")
     tc_bin.chmod(0o755)
     (dist / "V-2025" / "libexec").mkdir(parents=True)
     engine = dist / "V-2025" / "libexec" / "xdebug-engine"
-    engine.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    engine.write_text("#!/usr/bin/env sh\nexit 1\n", encoding="utf-8")
     engine.chmod(0o755)
 
     cfg_path = tmp_path / "toolchains.json"
@@ -833,7 +848,7 @@ def test_single_sided_analysis_cache_preflight_respects_toolchain_env(
     )
 
 
-def test_round3_security_hardening_fingerprints_doctor_and_xcov(
+def test_lsf_and_slurm_validate_flags_fingerprints_doctors_and_xcov_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -935,10 +950,10 @@ def test_round3_security_hardening_fingerprints_doctor_and_xcov(
         ["env", "--unset=", "bsub"],
         ["env", "--chdir=", "bsub"],
         ["env", "-u", "", "bsub"],
-        ["python3", "-W", "", "/opt/wrapper.py"],
+        ["python3", "-W", "", str(tmp_path / "wrapper.py")],
         ["-/env", "bsub"],
-        [" /usr/bin/env", "bsub"],
-        ["python3", "-W ", "/opt/wrapper.py"],
+        [" " + str(tmp_path / "env"), "bsub"],
+        ["python3", "-W ", str(tmp_path / "wrapper.py")],
         ["env", "A=1\n2", "bsub"],
     ):
         with pytest.raises(ValueError):
@@ -968,20 +983,20 @@ def test_round3_security_hardening_fingerprints_doctor_and_xcov(
         SallocRunner("salloc").resolve(["xdebug"], SallocOptions(queue="--"))
 
     # P2-1: scheduler_runtime_fingerprint includes bkill/scancel/squeue and fake switches.
-    assert scheduler_runtime_fingerprint("lsf", {"XVERIF_LSF_BKILL": "/bin/bk1"}) != (
-        scheduler_runtime_fingerprint("lsf", {"XVERIF_LSF_BKILL": "/bin/bk2"})
+    assert scheduler_runtime_fingerprint("lsf", {"XVERIF_LSF_BKILL": "bk1"}) != (
+        scheduler_runtime_fingerprint("lsf", {"XVERIF_LSF_BKILL": "bk2"})
     )
     assert scheduler_runtime_fingerprint("lsf", {"XVERIF_LOOP_FAKE_LSF": "1"}) is not None
-    assert scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SCANCEL": "/bin/sc1"}) != (
-        scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SCANCEL": "/bin/sc2"})
+    assert scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SCANCEL": "sc1"}) != (
+        scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SCANCEL": "sc2"})
     )
-    assert scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SQUEUE": "/bin/sq1"}) != (
-        scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SQUEUE": "/bin/sq2"})
+    assert scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SQUEUE": "sq1"}) != (
+        scheduler_runtime_fingerprint("slurm", {"XVERIF_SLURM_SQUEUE": "sq2"})
     )
     assert scheduler_runtime_fingerprint("slurm", {"XVERIF_LOOP_FAKE_SLURM": "1"}) is not None
 
     # P3-4: Slurm LoopWrapperService never reads LSF config env keys into Slurm logs.
-    monkeypatch.setenv("XVERIF_LSF_CLI_LOADED_CONFIG_PATH", "/stale/lsf.json")
+    monkeypatch.setenv("XVERIF_LSF_CLI_LOADED_CONFIG_PATH", str(tmp_path / "stale-lsf.json"))
     monkeypatch.setenv("XVERIF_LSF_ENV_KEYS", "STALE_LSF_KEY")
     monkeypatch.setenv("XVERIF_SLURM_SALLOC_ARGS", "--partition=bigmem --mem=256G")
     slurm_rt = resolve_mcp_runtime_config({

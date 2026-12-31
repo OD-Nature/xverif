@@ -91,7 +91,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.egg-info/
-.conda-xverif/
+.conda-xverif
 .xverif-test-cache/
 .xverif-test-results/
 .xverif/
@@ -106,6 +106,7 @@ xcov/tests/capability_probes/results/
 xverif_mcp/build/
 xdebug/xdebug
 xdebug/libexec/
+xcov/libexec/
 xdebug/signal.rc
 *_probeLog/
 probeLog/

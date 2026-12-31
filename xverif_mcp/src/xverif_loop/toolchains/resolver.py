@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -98,6 +99,44 @@ def _read_build_manifest(tool_bin: str) -> Json | None:
         "targets",
     )
     return {k: raw[k] for k in allowed if k in raw}
+
+
+def _same_release(left: str, right: str) -> bool:
+    """A numeric install directory may omit the banner's release letter."""
+    if left == right:
+        return True
+    numeric, banner = sorted((left, right), key=len)
+    return bool(
+        re.fullmatch(r"20\d{2}\.\d{2}(?:-[A-Za-z0-9._-]+)?", numeric)
+        and re.fullmatch(r"[A-Za-z]-" + re.escape(numeric), banner)
+    )
+
+
+def _matching_entries(
+    entries: list[ToolchainEntry], *, vcs: str | None = None, verdi: str | None = None
+) -> list[ToolchainEntry]:
+    """Prefer literal pairs. Never guess a missing letter across distinct releases."""
+    requested = {k: v for k, v in (("vcs_version", vcs), ("verdi_version", verdi)) if v}
+    matches = [
+        entry for entry in entries
+        if all(_same_release(getattr(entry, k), v) for k, v in requested.items())
+    ]
+    exact = [
+        entry for entry in matches
+        if all(getattr(entry, k) == v for k, v in requested.items())
+    ]
+    if exact:
+        return exact
+    for k, v in requested.items():
+        letters = {getattr(e, k) for e in matches if getattr(e, k) != v}
+        if len(letters) > 1:
+            raise ToolchainResolutionError(
+                "TOOLCHAIN_AMBIGUOUS",
+                f"{k} '{v}' matches multiple release prefixes; specify toolchain explicitly",
+                candidates=sorted(e.key for e in matches),
+                available_toolchains=sorted(e.key for e in entries),
+            )
+    return matches
 
 
 def _select_candidate(
@@ -212,12 +251,32 @@ def _finalize_resolution(
     repo_root_path: str | None,
     check_binary: bool,
 ) -> ResolvedToolchain:
+    # A numeric daidir can hide an explicit disagreement between the selected
+    # profile and a prefixed FSDB banner. Preserve daidir priority and report it.
+    primary = detected_summary["primary"]
+    secondary = detected_summary.get("secondary") or {}
+    for field, name in (("vcs_version", "VCS"), ("verdi_version", "Verdi")):
+        first, second = primary.get(field), secondary.get(field)
+        selected = getattr(entry, field)
+        if (first and second and first[0].isdigit() and _same_release(first, second)
+                and not _same_release(selected, second) and _same_release(first, selected)):
+            warnings.append(
+                f"Selected {name} version ({selected}) differs from fsdb {name} version "
+                f"({second}); routing with daidir version."
+            )
     child_env = build_toolchain_env(
         entry,
         base_env=base_env,
         all_entries=config.toolchains.values(),
         repo_root_path=repo_root_path,
     )
+    if backend == "xcov" and child_env.get("XVERIF_XCOV_BACKEND") == "urg":
+        # Summary reads need no worker. Resolve the binary now, open it lazily
+        # for exclusion, and never inherit a worker built for a different SDK.
+        child_env.setdefault(
+            "XVERIF_XCOV_NPI_WORKER",
+            os.path.join(config.dist_root, entry.key, "libexec", "xcov-npi-worker"),
+        )
     tool_bin = _resolve_tool_bin(
         entry,
         backend=backend,
@@ -302,7 +361,7 @@ def resolve_toolchain_for_session(
                     if (
                         primary.vcs_version
                         and secondary.vcs_version
-                        and primary.vcs_version != secondary.vcs_version
+                        and not _same_release(primary.vcs_version, secondary.vcs_version)
                     ):
                         warnings.append(
                             f"daidir VCS version ({primary.vcs_version}) differs from "
@@ -311,7 +370,7 @@ def resolve_toolchain_for_session(
                     if (
                         primary.verdi_version
                         and secondary.verdi_version
-                        and primary.verdi_version != secondary.verdi_version
+                        and not _same_release(primary.verdi_version, secondary.verdi_version)
                     ):
                         warnings.append(
                             f"daidir Verdi version ({primary.verdi_version}) differs from "
@@ -364,9 +423,7 @@ def resolve_toolchain_for_session(
     entries = list(config.toolchains.values())
 
     if vcs and verdi:
-        exact_pair = [
-            e for e in entries if e.vcs_version == vcs and e.verdi_version == verdi
-        ]
+        exact_pair = _matching_entries(entries, vcs=vcs, verdi=verdi)
         if exact_pair:
             chosen = _select_candidate(
                 exact_pair,
@@ -394,7 +451,7 @@ def resolve_toolchain_for_session(
             f"Detected VCS/Verdi pair (vcs={vcs}, verdi={verdi}) is not configured "
             f"in toolchains; attempting fallback match using VCS version '{vcs}'."
         )
-        vcs_matches = [e for e in entries if e.vcs_version == vcs]
+        vcs_matches = _matching_entries(entries, vcs=vcs)
         if vcs_matches:
             chosen = _select_candidate(
                 vcs_matches,
@@ -426,7 +483,7 @@ def resolve_toolchain_for_session(
         )
 
     if vcs:
-        vcs_matches = [e for e in entries if e.vcs_version == vcs]
+        vcs_matches = _matching_entries(entries, vcs=vcs)
         if vcs_matches:
             chosen = _select_candidate(
                 vcs_matches,
@@ -457,7 +514,7 @@ def resolve_toolchain_for_session(
         )
 
     if verdi:
-        verdi_matches = [e for e in entries if e.verdi_version == verdi]
+        verdi_matches = _matching_entries(entries, verdi=verdi)
         if verdi_matches:
             chosen = _select_candidate(
                 verdi_matches,

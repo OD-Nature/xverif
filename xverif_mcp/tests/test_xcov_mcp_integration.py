@@ -47,38 +47,26 @@ def _call_tool(server, name, args=None):
     return anyio.run(_run)
 
 
-def _resolve_test_vdb() -> str:
-    env = os.environ.get("XVERIF_TEST_VDB")
-    if env and os.path.isdir(env):
-        return env
-
-    xverif_home = os.environ.get("XVERIF_HOME") or str(
-        Path(__file__).resolve().parents[2]
-    )
-    candidates = [
-        os.path.join(xverif_home, "xcov", "fixtures", "comprehensive", "out", "comprehensive.vdb"),
-    ]
-    for c in candidates:
-        if os.path.isdir(c):
-            return c
-    pytest.skip("XVERIF_TEST_VDB not set and no default VDB found; run: pytest --xverif-prepare xcov.comprehensive")
+@pytest.fixture
+def test_vdb(xverif_fixture):
+    return str(xverif_fixture("xcov.comprehensive") / "comprehensive.vdb")
 
 
-@pytest.fixture(scope="module")
-def test_vdb():
-    return _resolve_test_vdb()
+@pytest.fixture
+def exclusion_vdb(xverif_fixture):
+    return str(xverif_fixture("xcov.exclusion") / "exclusion.vdb")
 
 
-@pytest.fixture(scope="module")
-def exclusion_vdb():
-    xverif_home = os.environ.get("XVERIF_HOME") or str(Path(__file__).resolve().parents[2])
-    versions_dir = os.path.join(xverif_home, ".xverif-test-cache", "fixtures", "xcov.exclusion", "versions")
-    if os.path.isdir(versions_dir):
-        for vhash in sorted(os.listdir(versions_dir), reverse=True):
-            vdb = os.path.join(versions_dir, vhash, "resources", "exclusion.vdb")
-            if os.path.isdir(vdb):
-                return vdb
-    pytest.skip("exclusion VDB not found; run: pytest --xverif-prepare xcov.exclusion")
+@pytest.fixture(autouse=True)
+def cleanup_test_sessions(monkeypatch):
+    yield
+    server = sys.modules.get("xverif_mcp.server")
+    if server is not None:
+        manager = server.cov._sessions
+        # Failed assertions must not leave this test's native loops alive.
+        for name in list(manager.sessions):
+            manager.kill_session(name)
+        assert manager.close_all()["ok"]
 
 
 @pytest.fixture(scope="module")
@@ -140,6 +128,8 @@ def test_cov_fake_lsf_outer_and_inner_urg_full_chain(
     monkeypatch, test_vdb, xverif_home, tmp_path,
 ):
     """外层 bsub -I stdio-loop 与内层 bsub -K URG 同时生效。"""
+    monkeypatch.delenv("XVERIF_TOOLCHAINS_CONFIG", raising=False)
+    monkeypatch.delenv("XVERIF_LSF_BSUB_ARGS", raising=False)
     fake_bsub = shlex.join([
         sys.executable, "-m", "xverif_loop.lsf.fake_bsub",
     ])
@@ -161,11 +151,17 @@ def test_cov_fake_lsf_outer_and_inner_urg_full_chain(
         "FAKE_BSUB_STDOUT_NOISE_BEFORE_READY": "1",
         "FAKE_BSUB_SCHEDULER_FRAMING": "1",
     }
-    server = _server(monkeypatch, overrides)
+    # The scheduler inherits the OS environment. Set its inputs before
+    # isolating Python-side environment changes made by the MCP server.
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    server = _server(monkeypatch)
 
     content, _ = _call_tool(server, "xverif_cov_session_open", {
         "name": "mcp_fake_lsf_fullchain",
         "vdb": test_vdb,
+        "bsub_args": "-M 8192 -n 2",
         "queue": "outer_session_queue",
         "resource": "select[type==any]",
     })
@@ -175,11 +171,13 @@ def test_cov_fake_lsf_outer_and_inner_urg_full_chain(
     assert outer["mode"] == "lsf"
     assert outer["status"] == "ready"
     assert outer["requested"] == {
+        "bsub_args": "-M 8192 -n 2",
         "queue": "outer_session_queue",
         "resource": "select[type==any]",
         "wall_time_sec": 7200.0,
     }
     assert outer["submitted"]["queue"] == "outer_session_queue"
+    assert "-M 8192 -n 2" in outer["submitted"]["bsub_args"]
     assert outer["submitted"]["job_id"] == "123"
     assert outer["submitted"]["wall_time_minutes"] == "120"
 
@@ -217,6 +215,7 @@ def test_cov_fake_lsf_outer_and_inner_urg_full_chain(
     })
     warm_opened = json.loads(content[0].text)
     assert warm_opened["ok"] is True, warm_opened
+    assert "-M 8192" not in (warm_opened["session"]["scheduler"]["submitted"].get("bsub_args") or "")
     assert warm_opened["session"]["scheduler"]["submitted"]["queue"] == (
         "outer_session_queue"
     )
@@ -354,9 +353,11 @@ def test_cov_scope_children(monkeypatch, test_vdb, xverif_home):
     })
 
 
-def test_cov_export_code_coverage(monkeypatch, test_vdb, xverif_home, tmp_path):
+@pytest.mark.parametrize("backend", ["ucapi", "urg"])
+def test_cov_export_code_coverage(monkeypatch, test_vdb, xverif_home, tmp_path, backend):
     """xverif_cov_query(export.code_coverage) 导出严格单实例 bundle。"""
     overrides = {
+        "XVERIF_XCOV_BACKEND": backend,
         "XVERIF_HOME": xverif_home,
         "XVERIF_MCP_BACKEND": "direct",
         "XVERIF_XCOV_EXPORT_ROOTS": str(tmp_path),
@@ -368,17 +369,22 @@ def test_cov_export_code_coverage(monkeypatch, test_vdb, xverif_home, tmp_path):
     })
 
     output_dir = str(tmp_path / "export_code")
-    denied, _ = _call_tool(server, "xverif_cov_query", {
-        "session_id": "mcp_int_export",
-        "action": "export.code_coverage",
-        "args": {"scopes": ["top.u_core0"], "metrics": ["line"],
-                 "output": {"path": output_dir}},
-        "output_format": "json",
-    })
-    denied_payload = json.loads(denied[0].text)
-    assert denied_payload["ok"] is False
-    assert denied_payload["error"]["code"] == "OUTPUT_PATH_UNSAFE"
-    assert not Path(output_dir).exists()
+    for output_format in ("json", "envelope"):
+        denied, _ = _call_tool(server, "xverif_cov_query", {
+            "session_id": "mcp_int_export",
+            "action": "export.code_coverage",
+            "args": {"scopes": ["top.u_core0"], "metrics": ["line"],
+                     "output": {"path": output_dir}},
+            "output_format": output_format,
+        })
+        denied_payload = json.loads(denied[0].text)
+        assert denied_payload["ok"] is False
+        assert denied_payload["error"]["code"] == "OUTPUT_PATH_UNSAFE"
+        if output_format == "envelope":
+            assert denied_payload["json"]["error"] == denied_payload["error"]
+        else:
+            assert "json" not in denied_payload
+        assert not Path(output_dir).exists()
 
     content, _ = _call_tool(server, "xverif_cov_query", {
         "session_id": "mcp_int_export",

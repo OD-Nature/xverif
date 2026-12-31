@@ -36,7 +36,7 @@ STREAM_PACKET_GOLDEN = {
     },
 }
 STREAM_XOUT_GOLDEN_LINES = [
-    "packet_stable_fields    : opcode=8'ha3",
+    "packet_stable_fields: opcode=8'ha3",
     "18     185ns  0           data=32'h4000000c seq=16'hc",
 ]
 

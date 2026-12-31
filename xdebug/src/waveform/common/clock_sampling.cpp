@@ -268,7 +268,7 @@ bool ClockSampleScanner::scan(const std::vector<ClockSampleSignal>& signals,
     const npiFsdbTime init_time = begin > 0 ? begin - 1 : begin;
     if (!reader.read_initial_values(entries, init_time, format, initial,
                                     error)) {
-        error = "Failed to read initial sampled values";
+        error = "Failed to read initial sampled values: " + error;
         return false;
     }
 
@@ -431,7 +431,7 @@ bool ClockExpressionSampleScanner::scan(
     const npiFsdbTime init_time = begin > 0 ? begin - 1 : begin;
     if (!reader.read_initial_values(entries, init_time, format, initial,
                                     error)) {
-        error = "Failed to read initial expression clock values";
+        error = "Failed to read initial expression clock values: " + error;
         return false;
     }
 

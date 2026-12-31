@@ -10,7 +10,12 @@ interface:
     对关键信号或接口生成 schema-valid JSON，通过 list.load、stream.config.load、
     axi.config.load、apb.config.load 或 ahb.config.load 加载后按 recommended_actions
     使用 value.at，不反复调用 batch。
+    用脚本调用 nwave.rc.generate 生成 RC，默认省略信号 radix，保留枚举名称，禁止全量套用 hex。
+    仅为普通数据或用户明确要求数字显示的信号单独指定进制。
     xcov 默认 XVERIF_XCOV_BACKEND=ucapi，C++ 直读 UCAPI，需先构建 xcov/bin/xcov
-    并自备 Verdi/UCAPI；显式 urg 保留 Python/URG 路径。xcov 先查询摘要，再导出
-    code/assert/functional gap；
+    并自备 Verdi/UCAPI。显式 urg 使用 Python/URG，exclusion 由独立 NPI worker 处理。
+    URG 的 functional_coverage.summary 报 TYPE 分数，scope.summary 和 metrics.list 按 XML Group 计数比计算，可能包含权重。
+    摘要覆盖子树，代码明细仅覆盖实例自身，解析失败时保留 diagnostic_path 指向的原文。
+    xcov 先查询摘要，再导出 code/assert/functional gap。
+    URG 缺少 grpinfo.txt 时依据 functional_empty_proof.json 和配套 XML 核实零缺口。
     exclusion reason 必须先导出 CSV、再导出 EL，确认成功后才关闭 session。

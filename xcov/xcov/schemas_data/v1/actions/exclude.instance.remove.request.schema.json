@@ -42,6 +42,7 @@
       "type": "object"
     },
     "request_id": {
+      "description": "Required for each stdio-loop request; optional for one-shot CLI requests. MCP manages this transport field.",
       "minLength": 1,
       "type": "string"
     },

@@ -106,28 +106,28 @@ def validate_summary_artifacts(report_dir: str | Path) -> Dict[str, Path]:
             "URG summary report directory is missing",
             report_dir=str(root),
         )
-    paths = {name: root / name for name in KNOWN_ARTIFACTS}
-    missing = [
-        name for name in CORE_ARTIFACTS
-        if not paths[name].is_file() or paths[name].is_symlink()
-    ]
-    empty = [
-        name for name in CORE_ARTIFACTS
-        if paths[name].is_file() and paths[name].stat().st_size == 0
-    ]
+    # Optional evidence may be absent. Every present artifact participates
+    # in the same file, size and cache-integrity checks as the required pair.
+    missing = []
+    present = {}
+    for name in KNOWN_ARTIFACTS:
+        path = root / name
+        if path.is_symlink():
+            missing.append(name)
+        elif path.is_file():
+            present[name] = path
+        elif name in CORE_ARTIFACTS or path.exists():
+            missing.append(name)
+    sizes = {name: path.stat().st_size for name, path in present.items()}
+    empty = [name for name, size in sizes.items() if size == 0]
     if missing or empty:
         raise XcovError(
             "URG_SUMMARY_INCOMPLETE",
-            "URG summary report is missing required non-empty artifacts",
+            "URG summary artifacts must be regular, non-empty files",
             report_dir=str(root),
             missing=missing,
             empty=empty,
         )
-    present = {
-        name: path for name, path in paths.items()
-        if path.is_file() and not path.is_symlink()
-    }
-    sizes = {name: path.stat().st_size for name, path in present.items()}
     oversized = [name for name, size in sizes.items() if size > MAX_ARTIFACT_BYTES]
     total_size = sum(sizes.values())
     if oversized or total_size > MAX_ARTIFACT_TOTAL_BYTES:
@@ -138,7 +138,7 @@ def validate_summary_artifacts(report_dir: str | Path) -> Dict[str, Path]:
             resource_count=total_size,
             max_resource_count=MAX_ARTIFACT_TOTAL_BYTES,
         )
-    return {name: paths[name] for name in CORE_ARTIFACTS}
+    return present
 
 
 def parse_urg_summary(report_dir: str | Path) -> UrgSummaryIndex:
@@ -230,7 +230,7 @@ def _reject_xml_dtd(xml_path: Path) -> None:
         return
 
 
-def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
+def _read_xml_rows(xml_path: Path) -> Tuple[List[str], Dict[str, Json], List[Json], List[Json]]:
     metric_names: List[str] = []
     scope_rows: Dict[str, Json] = {}
     functional_rows: List[Json] = []
@@ -297,6 +297,17 @@ def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
     if not metric_names:
         raise _xml_error(xml_path, "session.xml contains no builtin metric definitions")
 
+    return metric_names, scope_rows, functional_rows, assertion_rows
+
+
+def functional_evidence_rows(xml_path: Path) -> List[Json]:
+    """Retain both TYPE and instance rows when checking an omitted brief report."""
+    _, _, rows, _ = _read_xml_rows(xml_path)
+    return _select_functional_summary_rows(rows) + [row for row in rows if row.get("instance")]
+
+
+def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
+    metric_names, scope_rows, functional_rows, assertion_rows = _read_xml_rows(xml_path)
     xml_instances = tuple(sorted(scope_rows))
     xml_instance_parent = {
         name: row["parent"] for name, row in scope_rows.items()
@@ -325,13 +336,7 @@ def _parse_xml(xml_path: Path, tests: Tuple[str, ...]) -> UrgSummaryIndex:
         for name, row in scope_rows.items()
     }
     selected_functional = _select_functional_summary_rows(functional_rows)
-    _attach_functional_scope_metrics(
-        scope_metrics,
-        [
-            *selected_functional,
-            *(row for row in functional_rows if row["node_kind"] == "Groups Summary"),
-        ],
-    )
+    _attach_functional_scope_metrics(scope_metrics, functional_rows, set(xml_instances))
     return UrgSummaryIndex(
         metric_names=tuple(metric_names),
         tests=tests,
@@ -409,14 +414,6 @@ def _scope_context(elem: ET.Element, stack: List[Json]) -> Json:
             (ctx["name"] for ctx in reversed(stack) if ctx["type"] == "Coverage Instance"),
             name if scope_type == "Coverage Instance" else None,
         ),
-        "group_instance_summary": next(
-            (
-                ctx["attrs"].get("Group Instance Summary")
-                for ctx in reversed(stack)
-                if ctx["type"] == "Groups"
-            ),
-            None,
-        ),
         "metrics": {},
         "attrs": {},
     }
@@ -475,11 +472,17 @@ def _functional_row(ctx: Json, xml_path: Path) -> Optional[Json]:
         return None
     ratio = ctx["metrics"].get(metric_name)
     if ratio is None:
-        if ctx.get("group_instance_summary") == "0/0":
+        if scope_type in {"Covergroup Variant", "Coverage Instance"} and not ctx["attrs"] and not ctx["metrics"]:
+            # URG omits all TYPE metadata both for empty groups and for groups
+            # whose points all have weight zero. Those cases have different
+            # bin counts, so this XML cannot establish even a zero denominator.
+            # An empty INSTANCE also occurs under a fully scored TYPE when its
+            # option.weight differs from type_option.weight. It supplies no
+            # TYPE data and must not replace that parent's score or counts.
             ratio = {
-                "covered": 0,
-                "coverable": 0,
-                "missing": 0,
+                "covered": None,
+                "coverable": None,
+                "missing": None,
                 "excluded": 0,
                 "pct": None,
             }
@@ -514,6 +517,14 @@ def _functional_row(ctx: Json, xml_path: Path) -> Optional[Json]:
         "coverable": ratio["coverable"],
         "missing": ratio["missing"],
         "coverage_pct": score_pct,
+        "analysis_complete": ratio["coverable"] is not None,
+        # Verbose URG group ratios weight bin counts, while its ordinary
+        # group SCORE weights point/cross percentages. Preserve the TYPE
+        # weights so the latter can be recovered without another URG run.
+        "weight": (
+            _nonnegative_int(ctx["attrs"]["weight"], "weight", xml_path)
+            if "weight" in ctx["attrs"] else None
+        ),
         "status": [],
         "evidence": {},
     }
@@ -558,69 +569,161 @@ def _functional_full_name(ctx: Json) -> str:
 
 
 def _select_functional_summary_rows(rows: List[Json]) -> List[Json]:
-    instance_variants = {
-        row["variant"] for row in rows
-        if row["node_kind"] == "Coverage Instance"
-    }
-    selected: List[Json] = []
+    variants: Dict[str, Json] = {}
+    children: Dict[str, List[Json]] = {}
+    instance_variants = set()
     for row in rows:
         kind = row["node_kind"]
+        variant = row.get("variant")
+        if kind != "Groups Summary" and not isinstance(variant, str):
+            raise XcovError(
+                "URG_XML_CONTRACT_ERROR", "functional row is missing its TYPE identity",
+                scope_name=str(row.get("full_name", "")),
+            )
         if kind == "Covergroup Variant":
-            if row["variant"] not in instance_variants:
-                fallback = dict(row)
-                fallback["type"] = "npiCovCovergroup"
-                selected.append(fallback)
+            if variant in variants:
+                raise XcovError(
+                    "URG_XML_CONTRACT_ERROR", "duplicate functional TYPE variant",
+                    scope_name=variant,
+                )
+            variants[variant] = row
         elif kind == "Coverage Instance":
-            selected.append(row)
-        elif kind in {"Coverage Point", "Cross Coverage"}:
-            has_instance = bool(row.get("instance"))
-            if has_instance or row["variant"] not in instance_variants:
-                selected.append(row)
+            instance_variants.add(variant)
+        elif kind in {"Coverage Point", "Cross Coverage"} and not row.get("instance"):
+            children.setdefault(variant, []).append(row)
+    missing = (instance_variants | set(children)) - set(variants)
+    if missing:
+        raise XcovError(
+            "URG_XML_CONTRACT_ERROR", "functional summary requires a TYPE variant",
+            scope_name=str(sorted(missing)[0]),
+        )
+    selected: List[Json] = []
+    for variant, raw in variants.items():
+        direct = children.get(variant, [])
+        if raw.get("analysis_complete") is False:
+            if direct:
+                raise XcovError(
+                    "URG_XML_CONTRACT_ERROR", "unscored functional TYPE has unexpected point/cross rows",
+                    scope_name=variant,
+                )
+            group = dict(raw)
+            group["type"] = "npiCovCovergroup"
+            selected.append(group)
+            continue
+        if raw["weight"] is None and all(row["weight"] is None for row in direct):
+            # A counts-only XML summary contains no TYPE weights. Preserve its
+            # reported counts, but never present a count ratio as a TYPE score.
+            selected.extend([{
+                **raw, "type": "npiCovCovergroup", "coverage_pct": None,
+                "analysis_complete": False,
+            }, *direct])
+            continue
+        if not direct and raw["coverable"]:
+            raise XcovError(
+                "URG_XML_CONTRACT_ERROR", "functional TYPE is missing point/cross rows",
+                scope_name=variant,
+            )
+        for row in [raw, *direct]:
+            if row.get("weight") is None:
+                raise XcovError(
+                    "URG_XML_CONTRACT_ERROR", "functional TYPE weight is missing",
+                    scope_name=row["full_name"], field="weight",
+                )
+        covered = sum(row["covered"] for row in direct)
+        coverable = sum(row["coverable"] for row in direct)
+        score_value = _weighted_functional_score(direct)
+        group = dict(raw)
+        group.update({
+            "type": "npiCovCovergroup",
+            "covered": covered,
+            "coverable": coverable,
+            "missing": coverable - covered,
+            "coverage_pct": round(score_value, 4) if score_value is not None else None,
+        })
+        selected.extend([group, *direct])
     return selected
+
+
+def _weighted_functional_score(rows: Iterable[Json]) -> Optional[float]:
+    """Compute the ordinary URG TYPE score from unrounded point/cross ratios."""
+    weight_sum = 0
+    weighted_score = 0.0
+    for row in rows:
+        weight = row["weight"]
+        if row["coverable"] and weight > 0:
+            weight_sum += weight
+            weighted_score += (100.0 * row["covered"] / row["coverable"]) * weight
+    return weighted_score / weight_sum if weight_sum else None
 
 
 def _attach_functional_scope_metrics(
     scope_metrics: Dict[str, Json],
     rows: List[Json],
+    xml_instances: set[str],
 ) -> None:
-    by_scope: Dict[str, List[float]] = {}
-    ratio_by_scope: Dict[str, List[Json]] = {}
+    """Preserve the UCAPI/gettop count-ratio contract independently of TYPE scores.
+
+    For each variant, count its Coverage Instances when present, otherwise
+    use its XML Group counts. A Groups summary describes its own root only
+    when no more specific counts exist there.
+    """
+    instance_variants = {
+        row["variant"] for row in rows if row["node_kind"] == "Coverage Instance"
+    }
+    totals: Dict[str, Json] = {}
     for row in rows:
-        if row["node_kind"] == "Groups Summary":
-            scope = str(row["scope"])
+        if not row.get("scope"):
+            continue
+        scope = row["scope"]
+        kind = row["node_kind"]
+        if kind == "Groups Summary":
             if scope in scope_metrics:
                 scope_metrics[scope]["functional"] = {
-                    "covered": int(row["covered"]),
-                    "coverable": int(row["coverable"]),
-                    "missing": int(row["missing"]),
-                    "excluded": 0,
-                    "pct": (
-                        float(row["coverage_pct"])
-                        if row["coverage_pct"] is not None else None
-                    ),
+                    "covered": row["covered"], "coverable": row["coverable"],
+                    "missing": row["missing"], "excluded": 0, "pct": row["coverage_pct"],
                 }
             continue
-        if row["type"] != "npiCovCovergroup" or not row.get("scope"):
+        if kind == "Covergroup Variant" and row["variant"] in instance_variants:
             continue
-        scope = str(row["scope"])
-        if row["coverage_pct"] is not None:
-            by_scope.setdefault(scope, []).append(float(row["coverage_pct"]))
-        ratio_by_scope.setdefault(scope, []).append(row)
-    for scope, ratios in ratio_by_scope.items():
-        if scope not in scope_metrics:
+        if kind not in {"Covergroup Variant", "Coverage Instance"}:
             continue
-        percentages = by_scope.get(scope, [])
-        covered = sum(int(row["covered"]) for row in ratios)
-        coverable = sum(int(row["coverable"]) for row in ratios)
-        scope_metrics[scope]["functional"] = {
-            "covered": covered,
-            "coverable": coverable,
-            "missing": coverable - covered,
+        total = totals.setdefault(scope, {"covered": 0, "coverable": 0, "unknown": 0})
+        if not row["analysis_complete"]:
+            total["unknown"] += 1
+        else:
+            total["covered"] += row["covered"]
+            total["coverable"] += row["coverable"]
+
+    # Named blocks and packages contribute metrics without creating fake
+    # instance scopes. Propagate them to the nearest known ancestor, but
+    # preserve any existing design-instance totals and XML root summaries.
+    direct_instances = scope_metrics.keys() & totals.keys()
+    scopes = set(scope_metrics) | set(totals)
+    for scope in sorted(scopes, key=lambda name: name.count("."), reverse=True):
+        if scope not in totals:
+            continue
+        total = totals[scope]
+        parent = scope.rpartition(".")[0]
+        while parent and parent not in scopes:
+            parent = parent.rpartition(".")[0]
+        # Do not turn an actual child instance's direct counts into its
+        # parent's coverage. Lexical/synthetic scopes still need attribution.
+        if (parent and parent not in direct_instances
+                and "functional" not in scope_metrics.get(parent, {})
+                and (scope not in xml_instances or parent not in xml_instances or total["unknown"])):
+            target = totals.setdefault(parent, {"covered": 0, "coverable": 0, "unknown": 0})
+            for key, count in total.items():
+                target[key] += count
+        covered = total["covered"]
+        coverable = total["coverable"]
+        complete = not total["unknown"]
+        scope_metrics.setdefault(scope, {})["functional"] = {
+            "covered": covered if complete else None,
+            "coverable": coverable if complete else None,
+            "missing": coverable - covered if complete else None,
             "excluded": 0,
-            "pct": (
-                round(100.0 * covered / coverable, 4)
-                if coverable else None
-            ),
+            "analysis_complete": complete,
+            "pct": round(100.0 * covered / coverable, 4) if complete and coverable else None,
         }
 
 

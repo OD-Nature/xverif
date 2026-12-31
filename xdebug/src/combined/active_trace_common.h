@@ -4,6 +4,7 @@
 #include "core/npi/resource_guard.h"
 #include "core/npi/time_contract.h"
 #include "core/value/logic_value.h"
+#include "core/session/request_deadline.h"
 #include "waveform/io/value_reader.h"
 
 #include "npi.h"
@@ -36,6 +37,20 @@ inline std::string handle_info(npiHandle h) {
     return s ? s : "";
 }
 
+inline bool is_ref_obj_type(int type) {
+#ifdef npiRefObj
+    if (type == npiRefObj) return true;
+#endif
+    return type == 608;
+}
+
+inline bool is_modport_port_type(int type) {
+#ifdef npiMpPort
+    if (type == npiMpPort) return true;
+#endif
+    return type == 697;
+}
+
 inline std::string statement_kind(int type) {
     switch (type) {
     case npiContAssign:   return "assignment";
@@ -48,15 +63,9 @@ inline std::string statement_kind(int type) {
     case npiCaseItem:     return "case_item";
     case npiEventControl: return "event_control";
     case npiRelease:      return "release";
-#ifdef npiMpPort
-    case npiMpPort:       return "modport_port";
-#endif
-#ifdef npiRefObj
-    case npiRefObj:       return "ref_obj";
-#endif
     default:
-        if (type == 697) return "modport_port";
-        if (type == 608) return "ref_obj";
+        if (is_modport_port_type(type)) return "modport_port";
+        if (is_ref_obj_type(type)) return "ref_obj";
         return "other";
     }
 }
@@ -99,6 +108,7 @@ struct ActiveTraceResolveResult {
     int count = 0;
     bool precise_time_found = false;
     bool ambiguous = false;
+    bool modport_limit_reached = false;
     std::string active_time;
     std::string evidence_source = "fsdb_precise_time_static_trace";
     int static_candidate_count = 0;
@@ -142,13 +152,21 @@ inline bool is_assignment_like_statement(const drvLoadStmt_s& stmt) {
     return kind == "assignment" || kind == "force";
 }
 
+inline bool same_driver_statement(const drvLoadStmt_s& a, const drvLoadStmt_s& b) {
+    return a.useHdl && b.useHdl && npi_compare_objects(a.useHdl, b.useHdl) == 1 &&
+           ((!a.scopeHdl && !b.scopeHdl) ||
+            (a.scopeHdl && b.scopeHdl && npi_compare_objects(a.scopeHdl, b.scopeHdl) == 1));
+}
+
 inline ActiveTraceResolveResult resolve_active_driver_precise(
     npiFsdbFileHandle fsdb,
     npiHandle signal_hdl,
     const std::string& signal_name,
     const std::string& requested_time,
-    const trcOption_t& options) {
+    const trcOption_t& options,
+    drvLoadStmtVec_t* static_candidates = nullptr) {
     ActiveTraceResolveResult result;
+    if (static_candidates) static_candidates->clear();
 
     npiFsdbTime precise_fsdb_time = 0;
     if (!previous_fsdb_change_time(
@@ -173,9 +191,56 @@ inline ActiveTraceResolveResult resolve_active_driver_precise(
         return result;
     }
 
+    // L1 stops at interface modport declarations even with pass-through enabled.
+    // Expand explicit connections before checking activity. A declaration
+    // supplies connectivity evidence but cannot drive the net by itself.
+    constexpr size_t max_modport_boundaries = 64;
+    std::vector<size_t> expanded_modports;
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        const auto& candidate = candidates[index];
+        if (!candidate.useHdl || !is_modport_port_type(npi_get(npiType, candidate.useHdl)))
+            continue;
+        if (std::any_of(expanded_modports.begin(), expanded_modports.end(), [&](size_t prior) {
+                return same_driver_statement(candidates[prior], candidate);
+            }))
+            continue;
+        if (expanded_modports.size() >= max_modport_boundaries) {
+            result.modport_limit_reached = true;
+            result.static_candidate_count = static_cast<int>(candidates.size());
+            result.limitations.push_back(
+                "modport driver expansion exceeded " +
+                std::to_string(max_modport_boundaries) + " boundaries");
+            return result;
+        }
+        xdebug_core::request_deadline_checkpoint();
+        expanded_modports.push_back(index);
+        drvLoadStmtVec_t connected;
+        npi_trace_driver_by_hdl2(candidate.useHdl, connected, true, nullptr, options);
+        // An input modport reports itself plus its connected interface signal.
+        // Those handles are explicit connectivity from L1, not guessed RHS names.
+        const int direction = npi_get(npiDirection, candidate.useHdl);
+        if (direction == npiInput || direction == npiInout) {
+            for (auto signal : candidate.sigHdlVec) {
+                if (!signal || npi_compare_objects(signal, candidate.useHdl) == 1) continue;
+                drvLoadStmtVec_t upstream;
+                npi_trace_driver_by_hdl2(signal, upstream, true, nullptr, options);
+                connected.insert(connected.end(), upstream.begin(), upstream.end());
+            }
+        }
+        // Appending may invalidate candidate. Use only connected and indices from here.
+        for (const auto& item : connected) {
+            if (!item.useHdl) continue;
+            const bool duplicate = std::any_of(candidates.begin(), candidates.end(),
+                [&](const drvLoadStmt_s& existing) { return same_driver_statement(existing, item); });
+            if (!duplicate) candidates.push_back(item);
+        }
+    }
+    result.static_candidate_count = static_cast<int>(candidates.size());
+
     int active_assignment_count = 0;
     for (const auto& candidate : candidates) {
         if (!candidate.useHdl) continue;
+        if (is_modport_port_type(npi_get(npiType, candidate.useHdl))) continue;
         int active_rc = npi_check_active_handle(candidate.useHdl, result.active_time.c_str());
         if (active_rc != 1) continue;
         result.active.drvLoadStmtVec.push_back(candidate);
@@ -183,6 +248,8 @@ inline ActiveTraceResolveResult resolve_active_driver_precise(
         if (is_assignment_like_statement(candidate)) active_assignment_count++;
     }
 
+    // X-origin tmerge analysis uses exactly the same expanded driver set.
+    if (static_candidates) static_candidates->swap(candidates);
     result.count = static_cast<int>(result.active.drvLoadStmtVec.size());
     if (result.count == 0) {
         result.limitations.push_back(

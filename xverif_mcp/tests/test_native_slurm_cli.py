@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 
 from test_native_lsf_cli import _fake_tool
@@ -158,7 +159,7 @@ for line in sys.stdin:
         tool_path.chmod(0o755)
 
     # Invalid XVERIF_SLURM_SALLOC_ARGS returns CONFIG_ERROR directly.
-    bad_env = dict(env, XVERIF_SLURM_SALLOC_ARGS="--nice /bin/sh")
+    bad_env = dict(env, XVERIF_SLURM_SALLOC_ARGS=shlex.join(["--nice", os.sys.executable]))
     bad = _run("xdebug", {
         "api_version": "xdebug.v1",
         "action": "session.open",

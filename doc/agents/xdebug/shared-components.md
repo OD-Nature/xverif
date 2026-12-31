@@ -304,6 +304,21 @@ modport/mpport 是侧向关系，计入 visited/object budget，但不增加 hie
 - 成功发布后删除临时名并对父目录执行 `fsync`。新增协议 exporter 必须复用该组件，并在
   `test_atomic_artifact_publisher` 中覆盖 collision、writer failure 与 concurrent writer。
 
+## nWave RC 路径
+
+`src/waveform/service/rc_generator.*` 解析配置并渲染 RC。handler 使用每个唯一信号
+（包含 expression alias）的 FSDB handle 取得 scope/full-name，由
+`rc_fsdb_path_to_slash` 只转换 scope 分隔符，再经 `bind_rc_signal_paths` 同步分组、
+子分组和表达式。结构体/union 成员点号、数组下标和切片必须保留，不能用全串替换
+推断边界。校验完成后才写文件。解析时仅读取 FSDB 信号元数据。
+
+显示 radix 默认为空，渲染时不输出 radix 选项；FSDB 带枚举类型的信号首次恢复 RC 时
+由 nWave 保留枚举名称显示。显式 `radix:"hex"` 会输出 `-HEX` 并覆盖为数字显示，
+因此生成配置不得对全部信号统一设置数字 radix；普通数据按需设置，枚举保持默认。
+修复旧视图应修改 JSON 后重新生成 RC；当前 GUI 可选中枚举信号，通过
+**Waveform → Signal Value Radix → Enumerated Literal** 恢复文字，无需重新拉波形。
+此行为不需要枚举类型探测、值扫描或新接口；不要新增本机 RC 未提供的 `-ENUM` 选项。
+
 ## Transport/File Exchange
 
 路径：

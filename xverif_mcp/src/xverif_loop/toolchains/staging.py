@@ -39,6 +39,7 @@ _SKIP_REL_PATHS = frozenset({
     "xdebug/build",
     "xdebug/tmp",
     "xcov/bin",
+    "xcov/libexec",
     "xcov/build",
     "xcov/tmp",
 })

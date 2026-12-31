@@ -187,6 +187,10 @@ int main() {
     assert(fallback_socket.find("xdebug-") != std::string::npos);
     assert(fallback_socket.find(long_test_tmp) == std::string::npos);
     assert(fallback_socket.size() < 104);
+    assert(fallback_socket == xdebug_core::socket_path(config, "case_a"));
+    assert(fallback_socket != xdebug_core::socket_path(config, "case_b"));
+    assert(xdebug_core::connect_uds(std::string(sizeof(sockaddr_un::sun_path), 'x')) < 0);
+    assert(errno == ENAMETOOLONG);
     if (old_test_tmp_for_socket) {
         setenv("XVERIF_TEST_TMPDIR", saved_test_tmp_for_socket.c_str(), 1);
     } else {

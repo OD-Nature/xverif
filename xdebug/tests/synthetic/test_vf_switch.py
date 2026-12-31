@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import re
 from pathlib import Path
 from typing import Any
@@ -120,3 +121,103 @@ def test_vf_switch_fixture_stitches_segments(
                 "args": {"mode": "force"},
             },
         )
+
+
+@pytest.mark.synthetic
+@pytest.mark.waveform
+@pytest.mark.regression
+def test_vf_table_export_clock_column_and_segment_boundaries(
+    cli_runner: CliRunner, xverif_fixture: Any, tmp_path: Path
+) -> None:
+    vf = xverif_fixture("xdebug.ai_complex_wave_vf") / "out/waves.vf"
+    opened = _request(cli_runner, {
+        "api_version": "xdebug.v1",
+        "action": "session.open",
+        "target": {"fsdb": str(vf)},
+        "args": {"name": "vf_table_export"},
+    })
+    assert opened.ok, opened.response
+    target = {"session_id": opened.response["session"]["session_id"]}
+    clock = "ai_complex_top.clk"
+    signals = ["ai_complex_top." + name for name in (
+        "counter_inc", "event_race", "event_payload", "psel", "stable_sig",
+    )]
+
+    def export(columns, sample, row_count, **options):
+        result = _request(cli_runner, {
+            "api_version": "xdebug.v1",
+            "action": "table.export",
+            "target": target,
+            "args": {
+                "signals": columns,
+                "time_range": {"begin": "90ns", "end": "410ns"},
+                "sample": sample,
+                "time_unit": "ns",
+                "value_format": "dec",
+                **options,
+            },
+        })
+        assert result.ok, result.response
+        summary = result.response["summary"]
+        assert summary["row_count"] == row_count
+        assert summary["total_count"] == summary["returned_count"] == row_count
+        assert summary.keys().isdisjoint({
+            "scan_complete", "analysis_complete", "response_truncated", "truncation_scopes",
+        }), summary
+        data = result.response["data"]
+        assert data["time_column"] == "time(ns)"
+        assert [column["path"] for column in data["columns"]] == columns
+        return result.response
+
+    def expected(ns, before=False):
+        # ai_complex_top.sv drives these signals with nonblocking assignments.
+        # The first counter change in this window precedes the 100ns switch.
+        edge = ns - 1 if before else ns
+        selected = any(start <= edge < start + 20 for start in (205, 235, 265))
+        return [
+            "4" if edge < 95 else "5",
+            "0" if edge < 105 else "1",
+            str(0 if edge < 105 else (0x5A if edge < 115 else 0x3C)),
+            str(int(selected)),
+            "1",
+        ]
+
+    try:
+        times = range(95, 410, 10)
+        for point in ("before", "after"):
+            sample = {
+                "kind": "clock_edge", "clock": clock, "edge": "posedge", "sample_point": point,
+            }
+            # Including the clock exercises the VF initial read in ClockSampleScanner.
+            path = tmp_path / f"vf_{point}.csv"
+            written = export([clock, *signals], sample, len(times),
+                             output={"path": str(path), "file_format": "csv"})
+            assert written["summary"]["status"] == "written"
+            assert written["summary"]["output_bytes"] == path.stat().st_size
+            with path.open(encoding="utf-8", newline="") as stream:
+                header, *rows = csv.reader(stream)
+            assert header == ["time(ns)", clock, *signals]
+            clock_value = "0" if point == "before" else "1"
+            assert rows == [
+                [str(t), clock_value, *expected(t, before=point == "before")] for t in times
+            ]
+
+            # Omitting the clock allows the cached, interval-driven scan.
+            preview = export(signals, sample, len(times), line_limit=len(times))
+            assert preview["data"]["rows"] == [[time, *values] for time, _, *values in rows]
+
+        # Sample at every switch itself as well as on both sides of the cut.
+        ticks = range(90, 411, 5)
+        period = export([clock, *signals], {"kind": "period", "period": "5ns"},
+                        len(ticks), line_limit=len(ticks))
+        assert period["data"]["rows"] == [
+            [str(t), str((t // 5) % 2), *expected(t)] for t in ticks
+        ]
+    finally:
+        closed = _request(cli_runner, {
+            "api_version": "xdebug.v1",
+            "action": "session.close",
+            "target": target,
+            "args": {"mode": "force"},
+        })
+        assert closed.ok, closed.response

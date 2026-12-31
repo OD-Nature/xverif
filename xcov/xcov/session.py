@@ -39,6 +39,7 @@ class XcovSession:
     reason_revision: int = 0
     persisted_reason_revision: int = 0
     last_discarded_reason_count: int = 0
+    manifest_counts: Json = field(default_factory=dict, init=False)
 
     @property
     def reason_dirty(self) -> bool:
@@ -76,6 +77,7 @@ class XcovSession:
 
     def public_json(self) -> Json:
         summary = self.backend.summary()
+        self.manifest_counts = {k: summary[k] for k in ("test_count", "top_scope_count")}
         try:
             top_scopes = [s["full_name"] for s in self.backend.top_scopes()]
         except Exception:
@@ -139,6 +141,7 @@ class XcovSession:
 
     def clear_exclusions(self) -> None:
         self.set_el_path(None)
+        self.backend.invalidate_summary()
         self.exclusion_records.clear()
         self.loaded_el_without_reasons = False
         self.loaded_el_file_count = 0

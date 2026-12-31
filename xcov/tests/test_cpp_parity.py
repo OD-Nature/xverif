@@ -112,7 +112,7 @@ def test_cpp_read_actions_match_python(xverif_fixture, tmp_path):
     cpp_env = os.environ.copy()
     cpp_env["XVERIF_HOME"] = str(ROOT)
     py_env = os.environ.copy()
-    # tools/xcov defaults to the Python/URG backend; force it explicitly.
+    # Compare against the explicitly selected Python/URG backend.
     py_env["XVERIF_XCOV_BACKEND"] = "urg"
     py_env["XVERIF_XCOV_LOG_DIR"] = str(tmp_path / "logs")
 
@@ -253,3 +253,29 @@ def test_cpp_unknown_action_and_stdio_schema_error_parity(tmp_path):
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize("backend", ["ucapi", "urg"])
+def test_request_schema_reflects_transport(backend, tmp_path):
+    env = {**os.environ, "XVERIF_HOME": str(ROOT), "XVERIF_XCOV_BACKEND": backend,
+           "XVERIF_XCOV_LOG_DIR": str(tmp_path / "logs")}
+    request = {"api_version": "xcov.v1", "action": "schema", "request_id": "schema",
+               "args": {"action": "actions"}}
+    once = subprocess.run([str(XCOV_ENTRY), "--json", "-"], input=json.dumps(request),
+                          capture_output=True, text=True, check=True, env=env, timeout=30)
+    published = json.loads(once.stdout)["data"]["schema"]
+    assert "request_id" not in published["required"]
+    frames = [request, {"api_version": "xcov.v1", "action": "actions"},
+              {"api_version": "xcov.v1", "action": "stdio.quit", "request_id": "quit"}]
+    loop = subprocess.run([str(XCOV_ENTRY), "--stdio-loop"],
+                          input="".join(json.dumps(frame) + "\n" for frame in frames),
+                          capture_output=True, text=True, check=True, env=env, timeout=30)
+    _, schema, rejected, _ = map(json.loads, loop.stdout.splitlines())
+    from xcov.schemas import validate_stdio_request
+
+    published["required"].append("request_id")
+    published["x-correct-example"]["request_id"] = "req-example"
+    validate_stdio_request(schema["json"]["data"]["schema"]["x-correct-example"])
+    assert schema["json"]["data"]["schema"] == published
+    assert rejected["json"]["error"]["code"] == "SCHEMA_INVALID"
+    validate_stdio_request(rejected["json"]["error"]["correct_example"])

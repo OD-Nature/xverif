@@ -52,7 +52,8 @@
         "detail.atomic_result": {
           "enum": [
             "none_applied",
-            "none_published"
+            "none_published",
+            "rollback_failed"
           ],
           "type": "string"
         },
@@ -63,6 +64,9 @@
         "detail.attribute": {
           "minLength": 1,
           "type": "string"
+        },
+        "detail.automatic_retry": {
+          "type": "boolean"
         },
         "detail.backend_type": {
           "minLength": 1,
@@ -75,6 +79,10 @@
         "detail.capacity": {
           "minimum": 1,
           "type": "integer"
+        },
+        "detail.category": {
+          "minLength": 1,
+          "type": "string"
         },
         "detail.cause": {
           "type": "string"
@@ -120,6 +128,14 @@
         },
         "detail.diagnostic": {
           "type": "string"
+        },
+        "detail.diagnostic_path": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "detail.elapsed_seconds": {
+          "minimum": 0,
+          "type": "number"
         },
         "detail.empty": {
           "items": {
@@ -168,6 +184,10 @@
           "type": "string"
         },
         "detail.exit_code": {
+          "type": "integer"
+        },
+        "detail.expected_count": {
+          "minimum": 0,
           "type": "integer"
         },
         "detail.expected_signature": {
@@ -249,6 +269,13 @@
           },
           "type": "object"
         },
+        "detail.failure_kind": {
+          "enum": [
+            "timeout",
+            "transport"
+          ],
+          "type": "string"
+        },
         "detail.field": {
           "minLength": 1,
           "type": "string"
@@ -266,6 +293,10 @@
           "type": "integer"
         },
         "detail.group_by": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "detail.hint": {
           "minLength": 1,
           "type": "string"
         },
@@ -298,11 +329,11 @@
           "type": "string"
         },
         "detail.max_bytes": {
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "detail.max_entries": {
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "detail.max_items": {
@@ -338,6 +369,10 @@
         "detail.npi_units": {
           "minimum": 0,
           "type": "integer"
+        },
+        "detail.object": {
+          "minLength": 1,
+          "type": "string"
         },
         "detail.object_type": {
           "minLength": 1,
@@ -422,7 +457,6 @@
           "type": "integer"
         },
         "detail.returncode": {
-          "minimum": 0,
           "type": "integer"
         },
         "detail.rollback_error": {
@@ -476,6 +510,9 @@
         "detail.stderr_tail": {
           "type": "string"
         },
+        "detail.stdout_tail": {
+          "type": "string"
+        },
         "detail.strict_covered_target": {
           "type": "boolean"
         },
@@ -511,6 +548,10 @@
           "type": "string"
         },
         "detail.timeout_sec": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "detail.timeout_seconds": {
           "minimum": 0,
           "type": "number"
         },
@@ -682,6 +723,10 @@
           "type": "object"
         },
         "detail.value": {
+          "type": "string"
+        },
+        "detail.variable": {
+          "minLength": 1,
           "type": "string"
         },
         "detail.vdb": {

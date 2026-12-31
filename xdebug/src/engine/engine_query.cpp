@@ -28,6 +28,7 @@
 #include <signal.h>
 #include <sstream>
 #include <string>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -461,6 +462,7 @@ std::string ensure_error_code(const SessionEnsureResult& result) {
     if (result.status == "invalid_session_id") return "INVALID_SESSION_ID";
     if (result.status == "invalid_cache_arg") return "INVALID_ARGUMENT";
     if (result.status == "invalid_args") return "INVALID_REQUEST";
+    if (result.status == "uds_path_too_long") return "INVALID_CONFIG";
     if (result.status == "invalid_transport") return "INVALID_REQUEST";
     if (result.status == "secure_random_unavailable")
         return "SECURE_RANDOM_UNAVAILABLE";
@@ -509,7 +511,17 @@ OrderedJson session_open_failure_details(const SessionEnsureResult& result) {
             "valid integer byte budget within [" + min_str + ", 274877906944] and "
             "analysis_cache_max_bytes <= analysis_cache_hard_max_bytes";
     }
-    if (ensure_error_code(result) == "INVALID_CONFIG") {
+    if (result.status == "uds_path_too_long") {
+        const std::string key = xdebug_core::env_raw_string("XVERIF_TEST_TMPDIR").empty()
+            ? "HOME" : "XVERIF_TEST_TMPDIR";
+        details["config_key"] = key;
+        details["config_source"] = "environment";
+        details["expected"] = "UDS socket path shorter than " +
+            std::to_string(sizeof(sockaddr_un::sun_path)) + " bytes";
+        details["next_actions"] = OrderedJson::array({
+            "Use a shorter directory for " + key + " before opening the session"
+        });
+    } else if (ensure_error_code(result) == "INVALID_CONFIG") {
         const std::string config_key =
             xdebug_core::extract_env_config_key(result.message, "XDEBUG_SESSION_START_TIMEOUT_SEC");
         details["config_key"] = config_key;

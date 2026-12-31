@@ -217,6 +217,15 @@ int stdio_loop(xcov::Dispatcher& dispatcher) {
                                        xcov::Error("INTERNAL_ERROR", exc.what()));
         }
         const bool ok = rsp.value("ok", false);
+        if (!ok && rsp.contains("error") && rsp.at("error").is_object()) {
+            auto& error = rsp.at("error");
+            auto example = error.find("correct_example");
+            if (example != error.end() && example->is_object() &&
+                example->value("api_version", std::string()) == "xcov.v1" &&
+                !example->contains("request_id")) {
+                (*example)["request_id"] = "req-example";
+            }
+        }
         const bool wants_xout = (payload_format != "json");
         const bool wants_json = (!ok || payload_format != "xout");
         nlohmann::json envelope = {
@@ -281,7 +290,7 @@ int main(int argc, char** argv) {
         }
     }
     try {
-        xcov::Dispatcher dispatcher;
+        xcov::Dispatcher dispatcher(loop);
         if (loop) return stdio_loop(dispatcher);
         std::string text;
         if (input_arg.empty() || input_arg == "-") {

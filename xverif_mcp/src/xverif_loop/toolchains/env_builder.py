@@ -24,6 +24,7 @@ _EDA_HOME_VARS = (
     "XVERIF_XCOV_UCAPI_LIB",
     "XVERIF_XCOV_UCAPI_HOME",
     "XVERIF_XCOV_SCHEMA_DIR",
+    "XVERIF_XCOV_NPI_WORKER",
     "PYTHON",
 )
 _EDA_PREFIX_VARS = (
@@ -44,6 +45,7 @@ _TOOLCHAIN_VERIFIED_VARS = (
     "XVERIF_XCOV_UCAPI_LIB",
     "XVERIF_XCOV_UCAPI_HOME",
     "XVERIF_XCOV_SCHEMA_DIR",
+    "XVERIF_XCOV_NPI_WORKER",
 )
 
 
@@ -256,6 +258,9 @@ def prepare_lsf_session_env(
         if k and (k not in stripped_vars or k in env)
     }
     key_set.update(entry.env.keys())
+    # A compute-node override must not change the selected exclusion SDK.
+    if env.get("XVERIF_XCOV_BACKEND") == "urg":
+        key_set.update(("XVERIF_XCOV_VERDI_HOME", "XVERIF_XCOV_NPI_WORKER"))
     for var in _TOOLCHAIN_VERIFIED_VARS:
         if var in env:
             key_set.add(var)

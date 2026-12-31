@@ -36,9 +36,16 @@ SESSION_XML = """\
         <scope type="Covergroup Variant" name="top.u0::cg">
           <metric name="Group" value="3/4" excl="0" />
           <attr name="Score" value="75%" />
-          <scope type="Coverage Point" name="cp_direct">
+          <attr name="weight" value="1" />
+          <scope type="Coverage Point" name="cp">
             <metric name="Point" value="1/2" excl="0" />
             <attr name="Score" value="50%" />
+            <attr name="weight" value="1" />
+          </scope>
+          <scope type="Cross Coverage" name="cx">
+            <metric name="Cross" value="2/2" excl="0" />
+            <attr name="Score" value="100%" />
+            <attr name="weight" value="1" />
           </scope>
           <scope type="Coverage Instance" name="cg_i">
             <metric name="Group" value="3/4" excl="0" />
@@ -512,7 +519,8 @@ def test_urg_runner_direct_timeout_reclaims_whole_group(tmp_path):
         try:
             with open(f"/proc/{grandchild_pid}/stat", "r", encoding="utf-8") as handle:
                 state = handle.read().rsplit(") ", 1)[-1].split(" ", 1)[0]
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # The task can be reaped between opening /proc/<pid>/stat and reading it.
             state = None
         if state in (None, "Z"):
             break
@@ -1050,7 +1058,8 @@ def test_streaming_parser_keeps_code_assert_and_functional_types(tmp_path):
     group = next(row for row in index.functional_rows if row["type"] == "npiCovCovergroup")
     assert group["covergroup_type"] == "dut::cg"
     assert group["variant"] == "top.u0::cg"
-    assert group["instance"] == "cg_i"
+    assert group["instance"] is None
+    assert group["node_kind"] == "Covergroup Variant"
     assert {row.get("coverpoint") for row in index.functional_rows} == {None, "cp"}
     assert {row.get("cross") for row in index.functional_rows} == {None, "cx"}
 
@@ -1093,7 +1102,15 @@ def test_zero_denominator_exclusion_ratio_keeps_null_percentage(tmp_path):
     ).replace(
         '<metric name="Group" value="3/4" excl="0" />',
         '<metric name="Group" value="0/0" excl="4" />',
-    ).replace('<attr name="Score" value="75%" />', "")
+    ).replace(
+        '<metric name="Point" value="1/2" excl="0" />',
+        '<metric name="Point" value="0/0" excl="2" />',
+    ).replace(
+        '<metric name="Cross" value="2/2" excl="0" />',
+        '<metric name="Cross" value="0/0" excl="2" />',
+    ).replace('<attr name="Score" value="75%" />', "").replace(
+        '<attr name="Score" value="50%" />', "",
+    ).replace('<attr name="Score" value="100%" />', "")
     index = parse_urg_summary(_report(tmp_path, xml))
 
     assert index.scope_metrics["top.u0"]["line"] == {
@@ -1195,3 +1212,116 @@ def test_parser_accepts_functional_only_database(tmp_path):
         "Covergroup Variant": (4, 5),
         "Coverage Point": (2, 4),
     }
+    group = next(row for row in index.functional_rows if row["node_kind"] == "Covergroup Variant")
+    assert group["analysis_complete"] is False
+    assert group["coverage_pct"] is None
+    assert index.scope_metrics["top"]["functional"]["pct"] == 80.0
+
+
+@pytest.mark.parametrize("root", ["chip_tb.dut", "top", "pkg.\\class_name::method "])
+@pytest.mark.parametrize("indent", ["", "  "])
+def test_assert_gaps_accept_design_roots_and_do_not_duplicate_without_attempts(tmp_path, root, indent):
+    report = tmp_path / "asserts.txt"
+    report.write_text(f"""Summary for Assertions
+NUMBER PERCENT
+Uncovered 1 100.00
+-------------------------------------------------------------------------------
+Assertions Uncovered:
+ASSERTIONS CATEGORY SEVERITY ATTEMPTS REAL SUCCESSES FAILURES INCOMPLETE
+{indent}{root}.a_missing 0 0 0 0 0 0
+
+Assertions Without Attempts:
+ASSERTIONS CATEGORY SEVERITY ATTEMPTS REAL SUCCESSES FAILURES INCOMPLETE
+{indent}{root}.a_missing 0 0 0 0 0 0
+-------------------------------------------------------------------------------
+Summary for Cover Properties
+NUMBER PERCENT
+Uncovered 1 100.00
+-------------------------------------------------------------------------------
+Cover Properties Uncovered:
+COVER PROPERTIES CATEGORY SEVERITY ATTEMPTS MATCHES INCOMPLETE
+{indent}{root}.c_missing 0 0 41 0 0
+-------------------------------------------------------------------------------
+""")
+    rows = parse_urg_gap_report("assert", report)
+    assert len(rows) == 2
+    assert [row["scope"] for row in rows] == [root, root]
+    assert [row["name"] for row in rows] == ["a_missing", "c_missing"]
+    report.write_text(report.read_text().replace(f"{indent}{root}.c_missing 0 0 41 0 0", "unparsed detail"))
+    with pytest.raises(XcovError, match="assertion gap count does not match URG summary"):
+        parse_urg_gap_report("assert", report)
+
+
+def test_functional_expanded_cross_is_complete_and_compressed_or_truncated_rows_fail(tmp_path):
+    report = tmp_path / "grpinfo.txt"
+    text = """Group : chip_tb::cg
+Summary for Cross pair
+CATEGORY EXPECTED UNCOVERED COVERED PERCENT MISSING
+Automatically Generated Cross Bins 2 2 0 0.00 2
+Decompressed uncovered bins for pair
+left right COUNT AT LEAST
+rx auto[0] 0 1
+tx auto[0] 0 1
+-------------------------------------------------------------------------------
+"""
+    report.write_text(text)
+    rows = parse_urg_gap_report("functional", report)
+    assert [row["bin"] for row in rows] == ["[rx] [auto[0]]", "[tx] [auto[0]]"]
+    assert all(row["cross"] == "pair" and row["scope"] == "chip_tb" for row in rows)
+    report.write_text(text.replace("tx auto[0] 0 1\n", ""))
+    with pytest.raises(XcovError, match="functional gap count does not match"):
+        parse_urg_gap_report("functional", report)
+    report.write_text(text.replace("left right COUNT AT LEAST", "left right COUNT AT LEAST NUMBER").replace("rx auto[0] 0 1\ntx auto[0] 0 1", "* * -- -- 2"))
+    with pytest.raises(XcovError, match="compressed or unsupported"):
+        parse_urg_gap_report("functional", report)
+
+
+def test_functional_expanded_auto_bin_preserves_native_identity(tmp_path):
+    report = tmp_path / "grpinfo.txt"
+    report.write_text("""Group : tb_pkg::monitor::cg
+Summary for Variable mode
+CATEGORY EXPECTED UNCOVERED COVERED PERCENT
+Automatically Generated Bins 2 1 1 50.00
+Decompressed uncovered bins for mode
+NAME COUNT AT LEAST
+auto[1] 0 1
+-------------------------------------------------------------------------------
+""")
+    rows = parse_urg_gap_report("functional", report)
+    assert len(rows) == 1
+    assert rows[0]["scope"] == "tb_pkg.monitor"
+    assert rows[0]["covergroup"] == "tb_pkg::monitor::cg"
+    assert rows[0]["bin"] == "auto[1]"
+    from xcov.backend import _semantic_gap_key
+    native = {**rows[0], "bin": "[auto[1]]"}
+    assert _semantic_gap_key("functional", rows[0]) == _semantic_gap_key("functional", native)
+    assert _semantic_gap_key("functional", {**rows[0], "bin": "[user_bin]"}) != _semantic_gap_key("functional", {**rows[0], "bin": "user_bin"})
+
+
+def test_functional_expanded_auto_range_keeps_each_bin_and_validates_totals(tmp_path):
+    expanded = tmp_path / "expanded.txt"
+    text = """Group : top::cg
+Summary for Variable mode
+Automatically Generated Bins 4 3 1 25.00
+Decompressed uncovered bins for mode
+NAME COUNT AT LEAST
+auto[1] 0 1
+auto[2] 0 1
+auto[3] 0 1
+-------------------------------------------------------------------------------
+Summary for Cross pair
+Automatically Generated Cross Bins 1 1 0 0.00
+Decompressed uncovered bins for pair
+left right COUNT AT LEAST
+a auto[1] 0 1
+-------------------------------------------------------------------------------
+"""
+    expanded.write_text(text)
+    rows = parse_urg_gap_report("functional", expanded)
+    assert [(r["bin"], r["coverable"]) for r in rows] == [
+        ("auto[1]", 1), ("auto[2]", 1), ("auto[3]", 1), ("[a] [auto[1]]", 1),
+    ]
+    assert all(row["count"] == 0 for row in rows)
+    expanded.write_text(text.replace("auto[3] 0 1\n", ""))
+    with pytest.raises(XcovError, match="functional gap count does not match"):
+        parse_urg_gap_report("functional", expanded)

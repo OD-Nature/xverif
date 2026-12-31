@@ -82,7 +82,7 @@
       "handler": "_functional",
       "name": "functional_coverage.summary",
       "needs_session": true,
-      "use_when": "Aggregate functional coverage at covergroup, coverpoint, cross, or bin level."
+      "use_when": "Summarize coverage by covergroup, coverpoint or cross. The URG backend reports TYPE scores separately from bin counts."
     },
     {
       "do_not_use_when": "Do not use for exported per-assertion evidence artifacts.",
@@ -117,7 +117,7 @@
       "handler": "_exclude_load",
       "name": "exclude.load",
       "needs_session": true,
-      "use_when": "Load one or more native EL files in order using pynpi union semantics."
+      "use_when": "Load one or more native EL files in order using the selected coverage backend."
     },
     {
       "do_not_use_when": "Use export gap IDs for portable exclusions; coverage_ref is session-local.",

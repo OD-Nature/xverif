@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -120,17 +121,50 @@ CONSTANTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _probe_source() -> str:
+# V-2023.12-SP2 has two shifted properties and no compile-time-pruned
+# status bit. Accept only this exact layout while all three remain unused.
+_LEGACY_PROPERTIES = {"kScopeName": (45, 44), "kChecksum": (51, 50)}
+_LEGACY_MISSING = "kStatusCompileTimePruned"
+
+
+def _legacy_runtime_use(src_dir: Path) -> str | None:
+    names = re.compile(r"\b(?:" + "|".join([*_LEGACY_PROPERTIES, _LEGACY_MISSING]) + r")\b")
+    for path in src_dir.rglob("*"):
+        if path.suffix.lower() not in {".cpp", ".h", ".cc", ".hpp", ".inl", ".c", ".cxx", ".hxx", ".inc"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if path == src_dir / "coverage" / "ucapi_abi.h":
+            text = re.sub(r"^constexpr int k\w+ = \d+;", "", text, flags=re.MULTILINE)
+        match = names.search(text)
+        if match:
+            return f"{path.relative_to(src_dir)} uses {match[0]}"
+    return None
+
+
+def _probe_source(*, legacy: bool = False) -> str:
     lines = [
-        '#include "covdb_user.h"',
-        '#include "coverage/ucapi_abi.h"',
+        '#include <covdb_user.h>',
+        '#include <coverage/ucapi_abi.h>',
         "",
     ]
+    if legacy:
+        # A transitive include or compiler definition must not disguise a
+        # newer status enum as the legacy layout. A redeclaration fails closed.
+        lines.append("struct xcov_missing_status;")
+        lines.append("extern xcov_missing_status covdbStatusCompileTimePruned;")
     for abi_name, vendor_name in CONSTANTS:
-        lines.append(
-            f'static_assert(xcov::ucapi::{abi_name} == static_cast<int>({vendor_name}), '
-            f'"MISMATCH {abi_name} vs {vendor_name}");'
-        )
+        if legacy and abi_name == _LEGACY_MISSING:
+            # This status is absent on V-2023.12-SP2. Still pin our declaration.
+            condition = f"xcov::ucapi::{abi_name} == 16"
+        elif legacy and abi_name in _LEGACY_PROPERTIES:
+            current, previous = _LEGACY_PROPERTIES[abi_name]
+            condition = (
+                f"xcov::ucapi::{abi_name} == {current} && "
+                f"static_cast<int>({vendor_name}) == {previous}"
+            )
+        else:
+            condition = f"xcov::ucapi::{abi_name} == static_cast<int>({vendor_name})"
+        lines.append(f'static_assert({condition}, "MISMATCH {abi_name} vs {vendor_name}");')
     lines.append("")
     return "\n".join(lines)
 
@@ -169,15 +203,26 @@ def check_ucapi_abi(
     if not (src_dir / "coverage" / "ucapi_abi.h").is_file():
         return False, f"ucapi_abi.h not found under {src_dir}"
 
+    try:
+        header = header_path.read_text(encoding="utf-8", errors="replace")
+        header = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.DOTALL)
+        legacy = re.search(r"\bcovdbStatusCompileTimePruned\b", header) is None
+        if legacy:
+            usage = _legacy_runtime_use(src_dir)
+            if usage:
+                return False, f"UCAPI legacy profile cannot be used: {usage}"
+    except (OSError, UnicodeError) as exc:
+        return False, f"cannot inspect UCAPI sources: {exc}"
+
     # Compile-time static_assert check (-fsyntax-only) avoids emitting or executing
     # any temporary binary in /tmp, remaining safe on hardened noexec /tmp hosts.
     compile_cmd = [
         *compiler,
         "-std=c++17",
-        *extra_flags,
-        "-fsyntax-only",
         f"-I{header_path.parent}",
         f"-I{src_dir}",
+        *extra_flags,
+        "-fsyntax-only",
         "-x",
         "c++",
         "-",
@@ -185,7 +230,7 @@ def check_ucapi_abi(
     try:
         comp = subprocess.run(
             compile_cmd,
-            input=_probe_source(),
+            input=_probe_source(legacy=legacy),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -197,6 +242,11 @@ def check_ucapi_abi(
     except OSError as exc:
         return False, f"cannot execute compiler {compiler[0]!r}: {exc}"
     if comp.returncode == 0:
+        if legacy:
+            return True, (
+                f"UCAPI_ABI_OK checked={len(CONSTANTS) - 1} profile=V-2023.12-SP2 "
+                "unused=covdbScopeName:44/45,covdbChecksum:50/51,covdbStatusCompileTimePruned:absent"
+            )
         return True, f"UCAPI_ABI_OK checked={len(CONSTANTS)}"
     details = "\n".join(
         part.strip() for part in (comp.stdout, comp.stderr) if part.strip()

@@ -2806,7 +2806,7 @@ def _metric_gap_ref(loop: Loop, tmp_path: Path, scope: str,
     assert response["ok"], response
     for artifact in output.rglob(f"{metric}.json"):
         payload = json.loads(artifact.read_text())
-        for gap in payload.get("gaps", []):
+        for gap in _payload_gaps(payload):
             if gap.get("coverage_ref"):
                 return gap["coverage_ref"]
     return None
